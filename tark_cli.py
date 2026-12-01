@@ -877,7 +877,7 @@ def _run_safety_child(name: str, build_cmd: Callable[[str], list[str]], timeout:
 # (agy chose a spent model -> 429; codex defaults drift per account). Env overrides.
 _SAFETY_CODEX_MODEL = 'gpt-6-luna'
 _SAFETY_CLAUDE_EFFORT = 'medium'
-_SAFETY_AGY_MODEL = 'Gemini 3.8 Flash (High)'
+_SAFETY_AGY_MODEL = 'Gemini 4 Neon (High)'
 _SAFETY_CODEX_DISABLED = ('hooks', 'plugins', 'apps', 'shell_tool', 'browser_use',
                           'computer_use')
 
