@@ -51,12 +51,18 @@ Usage (examples assume `tark_cli` is on your PATH, e.g. a symlink to tark_cli.py
     tark_cli contracts-create [--title X --client N --template N ...]  # Create a contract (content-JSON via `api`)
     tark_cli contracts-update <id> [--status X] ...      # Patch a contract (sparse)
     tark_cli email-tasks-create --lead N [--subject X --body X --status REVIEW]  # Draft an email (never sends)
+    tark_cli activities [--lead N] [--deal N] [--completed yes|no] [--search X]  # Sales activities (sales:read)
+    tark_cli activities get <id>            # Sales activity detail (sales:read)
+    tark_cli activities create --activity-type CALL --lead N --subject X --planned-at "2027-02-22 10:00" --tz Europe/Tallinn  # (sales:write)
     tark_cli pipelines                      # CRM pipelines
     tark_cli pipeline-stages [--pipeline=X] # Pipeline stages
     tark_cli contract-types                 # Contract types (system)
     tark_cli contract-templates             # Contract templates (system)
     tark_cli contract-blocks                # Contract blocks (system)
     tark_cli clients [--search=X]           # Tenant clients
+    tark_cli recipe list <resource> [-f k=v] # Recipe (BOM) reads: recipes, products, orders, ... (recipe:read)
+    tark_cli recipe get <resource> <id>      # Recipe record detail (recipe:read)
+    tark_cli routing list|get {routings|steps|tasks} [<id>]  # Routing (BOP) reads (routing:read)
 
     # Detail (retrieve) by ID - one per PAT resource that allows retrieve:
     tark_cli {lead|offer|offer-line|contract|pipeline|pipeline-stage|email-task} <id>
@@ -114,7 +120,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # Sibling module - same directory. None-fallback keeps tark_cli working if the
 # file is missing (degraded: no cache, every call re-runs gemini).
@@ -290,6 +296,7 @@ def _get_user_id() -> int | None:
 # its own. DRF's generic boilerplate ("You do not have permission to perform this
 # action.") is not, and must not swallow the path-derived hint.
 _SCOPE_IN_DETAIL_RE = re.compile(r'\b[a-z][a-z0-9_]*:[a-z][a-z0-9_]*\b')
+_DRF_GENERIC_403 = 'You do not have permission to perform this action.'
 
 # Control + ANSI-escape bytes. Stripped before echoing SERVER-SUPPLIED text.
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
@@ -350,36 +357,58 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
         if e.code == 401:
             _err('Authentication failed (401). Check your PAT token.')
         elif e.code == 403:
-            # A `detail` that NAMES a scope wins outright -- the path-derived guess
-            # below cannot tell pm:write from pm:delete, and telling someone to add
-            # the scope they already hold sends them in a circle (the wiki `delete`
-            # op returns {"detail": "pm:delete scope required"} while every other
-            # /pm/ write needs only pm:write). A GENERIC detail is DRF boilerplate
-            # ("You do not have permission to perform this action." -- what every
-            # missing-scope PATScope denial returns) and must NOT swallow the hint:
-            # print both, or the other 30-odd commands lose their only next step.
+            # Three causes, three labels (C2 #21421): a missing TOKEN scope, a SEAT
+            # that lacks the permission, and (404/405 below) a route this server
+            # does not mount. A `detail` that NAMES a scope wins outright -- the
+            # path-derived guess below cannot tell pm:write from pm:delete, and
+            # telling someone to add the scope they already hold sends them in a
+            # circle (the wiki `delete` op returns {"detail": "pm:delete scope
+            # required"}; PATScope since #21421 returns "Token lacks required
+            # scope: <scope>"). DRF's GENERIC boilerplate ("You do not have
+            # permission to perform this action.") is a seat denial on current
+            # servers, but a server before #21421 also sent it for a missing scope,
+            # so it must NOT swallow the path hint: print both.
             try:
                 payload = json.loads(body_text)
             except (json.JSONDecodeError, ValueError):
                 payload = None
             detail = payload.get('detail') if isinstance(payload, dict) else None
             scope_hint = ''
+            seat_hint = ''
             if '/pm/' in path:
                 scope_hint = ' Add pm:write scope to your PAT.'
             elif '/workforce/' in path:
-                scope_hint = (' Needs a schedule capability (can_manage_all/location/team_schedule) on'
-                              ' the seat. (workforce:read/workforce:write PAT scopes are not yet'
-                              ' available on servers - use seat login: `aeg --auth login`.)')
-            if detail and _SCOPE_IN_DETAIL_RE.search(str(detail)):
-                _err(f'Permission denied (403): {_sanitize_inline(str(detail))}')
+                seat_hint = (' Needs a schedule capability (can_manage_all/location/team_schedule) on'
+                             ' the seat. (workforce:read/workforce:write PAT scopes are not yet'
+                             ' available on servers - use seat login: `aeg --auth login`.)')
+            scope_match = _SCOPE_IN_DETAIL_RE.search(str(detail)) if detail else None
+            if scope_match:
+                _err(f'Token scope missing (403): {_sanitize_inline(str(detail))}. The user may hold the '
+                     f'permission; this PAT does not carry the scope. Mint one that does: '
+                     f'`tokens create --scope {scope_match.group(0)}`.')
+            if detail and str(detail).strip() == _DRF_GENERIC_403:
+                _err(f'Seat permission denied (403): {_sanitize_inline(str(detail))} The user behind this '
+                     f'PAT lacks the permission (a server before C2 #21421 also sends this for a missing '
+                     f'token scope).{scope_hint}{seat_hint}')
             if detail:
-                _err(f'Permission denied (403): {_sanitize_inline(str(detail))}{scope_hint}')
-            _err(f'Permission denied (403).{scope_hint}')
+                _err(f'Seat permission denied (403): {_sanitize_inline(str(detail))} The token scope is '
+                     f'fine; the user behind this PAT lacks the permission or reach.{seat_hint}')
+            _err(f'Permission denied (403).{scope_hint}{seat_hint}')
+        elif e.code == 405:
+            _err(f'Route not mounted (405): {method} {path} is not open to PATs on this server '
+                 f'(the action is outside the PAT surface, or the deploy predates it).')
         elif e.code == 404:
             try:
                 payload = json.loads(body_text)
             except (json.JSONDecodeError, ValueError):
                 payload = None
+            # No route matched: Django's handler404 answers {"detail": "Not found.",
+            # "error": "The requested URL ...", "status_code": 404} (HTML under DEBUG).
+            # An object miss is DRF's {"detail": ...} only -- an unknown, hidden or
+            # foreign id, all the same answer by design.
+            if not isinstance(payload, dict) or 'status_code' in payload:
+                _err(f'Route not mounted (404): {path} does not exist on this server (module not '
+                     f'enabled, or the deploy predates this command).')
             if isinstance(payload, dict) and payload.get('detail'):
                 hint = ''
                 if 'wiki' in path and payload.get('header'):
@@ -398,6 +427,11 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
                 msg = f'HTTP {e.code}: {detail}'.strip().rstrip(':')
                 if missing:
                     msg += f'  [missing_section="{missing}"]'
+                # The server's handler folds field errors under `errors` with a bare
+                # "Validation error" detail; without them the caller cannot tell
+                # WHICH field was refused (e.g. an activity's lead id).
+                if payload.get('errors'):
+                    msg += f'  {_sanitize_inline(json.dumps(payload["errors"], ensure_ascii=True))[:500]}'
                 _err(msg)
             else:
                 _err(f'HTTP {e.code}: {body_text[:500]}')
@@ -599,8 +633,13 @@ _SCOPE_CAPABILITIES = {
     'pm:read':     'Read PM projects, boards, columns, tasks, comments, time entries',
     'pm:write':    'Create/update PM tasks, comments, boards, columns, projects, timers, time entries',
     'pm:delete':   'Delete PM tasks',
-    'sales:read':  'Read leads, pipelines, pipeline stages, contract types/blocks/templates',
-    'sales:write': 'Create/update leads, offers, offer-lines, contracts, clients, email drafts',
+    'sales:read':  'Read leads, pipelines, pipeline stages, contract types/blocks/templates, activities',
+    'sales:write': 'Create/update leads, offers, offer-lines, contracts, clients, email drafts; '
+                   'create activities',
+    'recipe:read':  'Read recipe (BOM) products, recipes, lines, variants, manufacturing orders, '
+                    'materials, runs (`recipe list|get`)',
+    'recipe:write': 'Create/update recipe products, recipes, lines, variants, orders, materials (via `api`)',
+    'routing:read': 'Read routing (BOP) routings, steps, tasks (`routing list|get`)',
     'users:read':  'Read the tenant user roster',
     # workforce:* - the client path exists, but NO server ships the PAT schedule API
     # yet (parked); `aeg` uses seat login. Labelled so nobody mints a dead token.
@@ -1900,6 +1939,163 @@ def cmd_offers(args):
         ])
     _table(['ID', 'Company', 'Status', 'Total', 'Created'], rows)
     print()
+
+
+# Sales activities (C2 #21421): calls, meetings, emails logged on a lead / deal /
+# client. PAT route /sales/activities/: list + retrieve need sales:read, create
+# sales:write. A parent outside the seat's reach is refused exactly like an unknown id.
+_ACTIVITY_FIELDS = [
+    ('lead', 'lead', 'i'), ('deal', 'deal', 'i'), ('client', 'client', 'i'),
+    ('contact', 'contact', 'i'), ('sales_order', 'sales_order', 'i'),
+    ('activity_type', 'activity_type', 's'), ('subject', 'subject', 's'), ('wiki', 'wiki', 's'),
+    ('planned_at', 'planned_at', 's'), ('completed_at', 'completed_at', 's'),
+    ('priority', 'priority', 's'), ('assigned_to', 'assigned_to', 'i'),
+]
+_ACTIVITY_TYPES = ('CALL', 'MEETING', 'EMAIL', 'NOTE', 'DEMO', 'FOLLOW_UP', 'TASK')
+
+
+def _activity_when(raw: str, tz_name: str | None, flag: str) -> str:
+    """An ISO 8601 date-time WITH its UTC offset. A naive time needs --tz: the server
+    would otherwise read it in its own zone and silently shift the call by hours."""
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+    except ValueError:
+        _err(f'--{flag} must be ISO 8601, e.g. 2027-02-22T10:00+02:00, or "2027-02-22 10:00" '
+             f'with --tz Europe/Tallinn.')
+    if dt.tzinfo is not None:
+        return dt.isoformat()
+    if not tz_name:
+        _err(f'--{flag} "{raw}" has no UTC offset. Add one (2027-02-22T10:00+02:00) or pass '
+             f'--tz Europe/Tallinn.')
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo(tz_name)
+    except (ImportError, KeyError, ValueError):  # unknown zone (KeyError subclass) / bad key / no tzdata
+        zone = None
+    if zone is None:
+        _err(f'Unknown --tz "{tz_name}" (an IANA zone name, e.g. Europe/Tallinn).')
+    return dt.replace(tzinfo=zone).isoformat()
+
+
+def _activity_parent(a: dict) -> str:
+    """The record an activity hangs on, with its title (blank when out of reach)."""
+    for key, title_key in (('lead', 'lead_title'), ('deal', 'offer_title'),
+                           ('sales_order', 'sales_order_display'), ('contact', 'contact_name'),
+                           ('client', None)):
+        if a.get(key):
+            title = a.get(title_key) if title_key else ''
+            return f'{key} #{a[key]}' + (f' {title}' if title else '')
+    return '-'
+
+
+def _activities_list(args):
+    params = {f: getattr(args, f, None)
+              for f in ('lead', 'deal', 'client', 'contact', 'sales_order', 'assigned_to', 'priority')}
+    if getattr(args, 'activity_type', None):
+        params['task_type'] = args.activity_type.upper()
+    if getattr(args, 'completed', None):
+        params['completed'] = 'true' if args.completed == 'yes' else 'false'
+    params['search'] = getattr(args, 'search', None)
+    params['ordering'] = getattr(args, 'ordering', None)
+    params['page_size'] = getattr(args, 'limit', None)
+    _simple_list(
+        'sales/activities', 'Sales activities',
+        ['ID', 'Type', 'Subject', 'Planned', 'On', 'Assignee', 'Done'],
+        lambda a: [
+            a.get('id', ''),
+            a.get('activity_type', ''),
+            a.get('subject', ''),
+            a.get('planned_at') or '-',
+            _activity_parent(a),
+            a.get('assigned_to_name') or '-',
+            'yes' if a.get('completed_at') else ('OVERDUE' if a.get('is_overdue') else '-'),
+        ],
+        args,
+        {k: v for k, v in params.items() if v is not None},
+    )
+
+
+def _activities_create(args):
+    _require_flags(args, ['activity_type'], 'activities create')
+    if args.activity_type.upper() not in _ACTIVITY_TYPES:
+        _err(f'--activity-type must be one of {", ".join(_ACTIVITY_TYPES)}.')
+    body = _sparse_body(args, _ACTIVITY_FIELDS)
+    body['activity_type'] = args.activity_type.upper()
+    for flag in ('planned_at', 'completed_at'):
+        if body.get(flag):
+            body[flag] = _activity_when(body[flag], getattr(args, 'tz', None), flag.replace('_', '-'))
+    data = _post('/api/v1/pat/sales/activities/', body)
+    if args.json:
+        _json_out(data)
+        return
+    print(f"  Created activity #{data.get('id')}: {data.get('activity_type', '')} "
+          f"\"{data.get('subject', '')}\" on {_activity_parent(data)}")
+    planned = data.get('planned_at')
+    utc = ''
+    if planned:
+        try:
+            utc = '  (UTC ' + datetime.fromisoformat(planned.replace('Z', '+00:00')).astimezone(
+                timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') + ')'
+        except ValueError:
+            utc = ''
+    print(f'  planned_at: {planned or "-"}{utc}')
+
+
+def cmd_activities(args):
+    """Sales activities (`/sales/activities/`): list (default), get <id>, create."""
+    action = getattr(args, 'action', None) or 'list'
+    if action == 'create':
+        _activities_create(args)
+    elif action == 'get':
+        if not getattr(args, 'id', None):
+            _err('activities get needs an activity ID.')
+        _make_detail_cmd('sales/activities', 'Sales activity')(args)
+    else:
+        _activities_list(args)
+
+
+# Recipe (BOM) and routing (BOP) PAT read surfaces (C2 #21421). Prefixes mirror the
+# backend's recipe/api/pat_urls.py and routing/api/pat_urls.py PAT_REGISTRATIONS; the
+# CLI reads only (list + get). Writes the backend allows go via `api --post/--patch`.
+_MODULE_RESOURCES = {
+    'recipe': ('recipe:read', (
+        'orders', 'products', 'recipes', 'recipe-lines', 'variants', 'recipe-quote-templates',
+        'product-categories', 'option-categories', 'variant-products', 'service-types',
+        'material-consumptions', 'order-materials', 'order-material-amendments', 'runs', 'tasks',
+        'station-assignments',
+    )),
+    'routing': ('routing:read', ('routings', 'steps', 'tasks')),
+}
+_MODULE_LABEL_KEYS = ('name', 'title', 'code', 'number', 'order_number', 'display_name', 'subject',
+                      'description')
+_MODULE_STATUS_KEYS = ('status', 'state', 'is_active')
+
+
+def _module_row(r: dict) -> list:
+    label = next((r[k] for k in _MODULE_LABEL_KEYS if r.get(k) not in (None, '')), '-')
+    status = next((r[k] for k in _MODULE_STATUS_KEYS if r.get(k) is not None), '-')
+    return [r.get('id', ''), label, status]
+
+
+def cmd_module_read(args):
+    """Recipe / routing reads: `<module> list <resource> [-f k=v]`, `<module> get <resource> <id>`."""
+    module = args.command
+    path = f'{module}/{args.resource}'
+    label = f'{module} {args.resource}'
+    if args.action == 'get':
+        if not getattr(args, 'id', None):
+            _err(f'{module} get {args.resource} needs an ID.')
+        _make_detail_cmd(path, label)(args)
+        return
+    params = {}
+    for kv in (getattr(args, 'filter', None) or []):
+        if '=' not in kv:
+            _err(f'--filter needs k=v, got {kv!r}. A bare flag would be dropped silently.')
+        k, v = kv.split('=', 1)
+        params[k] = v
+    if getattr(args, 'limit', None):
+        params['page_size'] = args.limit
+    _simple_list(path, label, ['ID', 'Name', 'Status'], _module_row, args, params)
 
 
 # ---------------------------------------------------------------------------
@@ -5246,6 +5442,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--limit', type=int, help='Max results')
     p.add_argument('--ordering', help='Ordering field (e.g. -created_at)')
 
+    # activities [list|get|create] (sales:read reads, sales:write create)
+    p = sub.add_parser('activities', help='Sales activities (calls, meetings, emails) - list, get <id>, '
+                       'or `create` (needs sales:write)')
+    p.add_argument('action', nargs='?', choices=['list', 'get', 'create'], default='list',
+                   help='Default: list.')
+    p.add_argument('id', nargs='?', help='get: activity ID')
+    _add_write_flags(p, _ACTIVITY_FIELDS)
+    p.add_argument('--tz', help='create: IANA zone for a --planned-at/--completed-at without a UTC '
+                   'offset (e.g. Europe/Tallinn)')
+    p.add_argument('--completed', choices=['yes', 'no'], help='list: only done / only open')
+    p.add_argument('--search', help='list: search subject + notes')
+    p.add_argument('--ordering', help='list: ordering field (default -planned_at)')
+    p.add_argument('--limit', type=int, help='list: page size')
+
+    # recipe / routing: read-only list + get over the module's PAT resources
+    for _mname, (_mscope, _mres) in _MODULE_RESOURCES.items():
+        p = sub.add_parser(_mname, help=f'{_mname.capitalize()} reads - `list <resource>` or '
+                           f'`get <resource> <id>` (needs {_mscope})')
+        p.add_argument('action', choices=['list', 'get'])
+        p.add_argument('resource', choices=_mres)
+        p.add_argument('id', nargs='?', help='get: record ID')
+        p.add_argument('--filter', '-f', action='append', help='list: query filter k=v (repeatable)')
+        p.add_argument('--limit', type=int, help='list: page size')
+
     # offer-lines
     p = sub.add_parser('offer-lines', help='Sales offer lines')
     p.add_argument('--offer', help='Filter by offer ID')
@@ -5534,6 +5754,9 @@ COMMANDS = {
     'users': cmd_users,
     'leads': cmd_leads,
     'offers': cmd_offers,
+    'activities': cmd_activities,
+    'recipe': cmd_module_read,
+    'routing': cmd_module_read,
     'offer-lines': cmd_offer_lines,
     'contracts': cmd_contracts,
     'pipelines': cmd_pipelines,
