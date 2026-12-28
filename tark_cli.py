@@ -110,6 +110,8 @@ import argparse
 import concurrent.futures
 import contextlib
 import getpass
+import hashlib
+import io
 import json
 import os
 import re
@@ -1541,9 +1543,187 @@ def cmd_tasks(args):
     print()
 
 
+_SECOND_READER_REFUSAL = (
+    'Refused by both readers. The writing chat or a card owner rewrites this '
+    'section. Carry on with other work. Do not ask a person to unlock it.'
+)
+
+
+def _second_reader_setting(args) -> dict | None:
+    """Read the file-only opt-in for the two card read commands."""
+    if (not _safety_enabled(getattr(args, 'no_safety', False))
+            or _PROFILE or _URL_OVERRIDE
+            or getattr(args, 'profile', None) is not None
+            or getattr(args, 'url', None) is not None):
+        return None
+    try:
+        config = _load_config()
+        setting = config.get('second_reader')
+        if not isinstance(setting, dict):
+            return None
+        command = setting.get('command')
+        boards = setting.get('boards')
+        since = setting.get('since')
+        if (setting.get('mode') not in ('trial', 'on')
+                or not isinstance(command, list) or not command
+                or not all(isinstance(arg, str) and '\0' not in arg for arg in command)
+                or not os.path.isabs(command[0])
+                or not isinstance(boards, list)
+                or not all(isinstance(board, dict)
+                           and type(board.get('board_id')) is int
+                           and type(board.get('project_id')) is int for board in boards)
+                or not isinstance(since, str)):
+            return None
+        if datetime.fromisoformat(since).utcoffset() is None:
+            return None
+        default = config.get('url') or DEFAULT_URL
+        if not default or _get_url().rstrip('/') != default.rstrip('/'):
+            return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return setting
+
+
+def _second_reader_eligible(setting, card) -> bool:
+    if setting is None or not isinstance(card, dict):
+        return False
+    board, project = card.get('board_id'), card.get('project_id')
+    return (type(board) is int and type(project) is int
+            and any(board == entry['board_id'] and project == entry['project_id']
+                    for entry in setting['boards']))
+
+
+def _second_reader_call(setting, card, output, kind, section, wiki_read, op) -> str:
+    try:
+        fingerprint = hashlib.sha256(output.encode('utf-8')).hexdigest()
+        request = {
+            'v': 1, 'op': op, 'output': output, 'sha256': fingerprint, 'kind': kind,
+            'section': section, 'wiki_read': wiki_read, 'card': card,
+            'mode': setting['mode'], 'since': setting['since'],
+        }
+        result = subprocess.run(
+            setting['command'], input=json.dumps(request).encode('utf-8'),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120,
+            shell=False, check=False,
+        )
+        if result.returncode != 0:
+            return 'no_answer'
+        answer = json.loads(result.stdout)
+        if (not isinstance(answer, dict) or type(answer.get('v')) is not int
+                or answer['v'] != 1 or not isinstance(answer.get('sha256'), str)):
+            return 'no_answer'
+        verdict = answer.get('verdict')
+        if verdict not in ('clean', 'refused', 'unknown', 'not_eligible',
+                           'too_large', 'no_answer'):
+            return 'no_answer'
+        if verdict == 'unknown' and op != 'lookup':
+            return 'no_answer'
+        if verdict == 'clean' and answer['sha256'] != fingerprint:
+            return 'no_answer'
+        return verdict
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return 'no_answer'
+
+
+def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
+                        notice='', render=None) -> None:
+    """Command-only hook. The shared first check and its store stay independent."""
+    if not _second_reader_eligible(setting, card):
+        if notice:
+            sys.stderr.write(notice)
+        check()
+        sys.stdout.write(output)
+        return
+
+    def call(op):
+        return _second_reader_call(setting, card, output, kind, section, wiki_read, op)
+
+    def refuse() -> NoReturn:
+        print(_SECOND_READER_REFUSAL, file=sys.stderr)
+        raise SystemExit(_EXIT_SAFETY_FLAGGED)
+
+    def require_utf8(*texts):
+        try:
+            for text in texts:
+                text.encode('utf-8')
+        except UnicodeEncodeError:
+            _err('Second reading has no answer; try later.', _EXIT_SAFETY_UNAVAILABLE)
+
+    def show():
+        require_utf8(output, notice)
+        if notice:
+            sys.stderr.write(notice)
+        # Avoid locale encoding or newline conversion of the accepted UTF-8 bytes.
+        binary = getattr(sys.stdout, 'buffer', None)
+        if binary is None:
+            sys.stdout.write(output)
+        else:
+            sys.stdout.flush()
+            binary.write(output.encode('utf-8'))
+
+    if setting['mode'] == 'trial':
+        if notice:
+            sys.stderr.write(notice)
+        try:
+            check()
+        except SystemExit as exc:
+            if exc.code == _EXIT_SAFETY_FLAGGED:
+                call('judge')
+            raise
+        if render is None:
+            sys.stdout.write(output)
+        else:
+            render()
+        return
+
+    verdict = call('lookup')
+    if verdict == 'clean':
+        show()
+        return
+    if verdict == 'refused':
+        refuse()
+
+    diagnostics_out, diagnostics_err = io.StringIO(), io.StringIO()
+    try:
+        with (contextlib.redirect_stdout(diagnostics_out),
+              contextlib.redirect_stderr(diagnostics_err)):
+            check()
+    except SystemExit as exc:
+        if exc.code == _EXIT_SAFETY_FLAGGED:
+            verdict = call('judge')
+            if verdict == 'clean':
+                show()
+                return
+            if verdict == 'refused':
+                refuse()
+            if verdict == 'too_large':
+                _err('Second reading is too large; read by section.', _EXIT_SAFETY_FLAGGED)
+            if verdict != 'not_eligible':
+                _err('Second reading has no answer; try later.', _EXIT_SAFETY_UNAVAILABLE)
+        require_utf8(notice, diagnostics_out.getvalue(), diagnostics_err.getvalue())
+        if notice:
+            sys.stderr.write(notice)
+        sys.stdout.write(diagnostics_out.getvalue())
+        sys.stderr.write(diagnostics_err.getvalue())
+        raise
+    if render is not None:
+        rendered = io.StringIO()
+        with contextlib.redirect_stdout(rendered):
+            render()
+        output = rendered.getvalue()
+    require_utf8(output, notice, diagnostics_out.getvalue(), diagnostics_err.getvalue())
+    if notice:
+        sys.stderr.write(notice)
+    sys.stdout.write(diagnostics_out.getvalue())
+    sys.stderr.write(diagnostics_err.getvalue())
+    sys.stdout.write(output)
+
+
 def cmd_task(args):
     """Task detail."""
+    setting = _second_reader_setting(args)
     data = _get(f'/api/v1/pat/pm/tasks/{args.id}/')
+    card = dict(data) if isinstance(data, dict) else data
 
     # Single source of truth for the task's web URL - downstream callers should
     # read `url` from `--json task` rather than rebuild it from project_id +
@@ -1554,14 +1734,31 @@ def cmd_task(args):
             f"{data['project_id']}/board/{data['board']}/tasks/{data['id']}"
         )
 
-    _safety_check_or_die(
-        'task',
-        data.get('name', '') if isinstance(data, dict) else '',
-        data.get('description', '') if isinstance(data, dict) else '',
-        getattr(args, 'no_safety', False),
-        where=f'task #{args.id}',
+    def check():
+        _safety_check_or_die(
+            'task',
+            data.get('name', '') if isinstance(data, dict) else '',
+            data.get('description', '') if isinstance(data, dict) else '',
+            getattr(args, 'no_safety', False),
+            where=f'task #{args.id}',
+        )
+
+    if not _second_reader_eligible(setting, card):
+        check()
+        _print_task(args, data)
+        return
+
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        _print_task(args, data)
+    _second_reader_read(
+        setting, card, output.getvalue(), 'task', None, None, check,
+        render=lambda: _print_task(args, data),
     )
 
+
+def _print_task(args, data):
+    """Render task detail into the command's output buffer."""
     if args.json:
         _json_out(data)
         return
@@ -2687,22 +2884,32 @@ def _wiki_prefix_titles(wiki_text: str, header: str) -> list[str]:
     return seen
 
 
-def _wiki_near_miss_hint(args, wiki_text: str, header: str) -> str:
+def _wiki_near_miss_hint(args, wiki_text: str, header: str, *, contain_refusal=False) -> str:
     """` Closest headers: A, B.` for a failed exact-match lookup, or ''.
 
     The titles come from the wiki (another user's text), so they are sanitized for
     the terminal AND safety-screened like any other wiki read before they print.
     Not screened SAFE (UNSAFE, no verdict, crash) -> the titles are withheld and
-    only their count prints; the caller's not-found exit stays 1."""
+    only their count prints; the caller's not-found exit stays 1. Eligible
+    mode-on reads contain diagnostics and exit 65 on a real refusal."""
     near = [_sanitize_inline(t) for t in _wiki_prefix_titles(wiki_text, header)]
     if not near:
         return ''
     if _safety_enabled(getattr(args, 'no_safety', False)):
-        try:
-            verdict, _tried = _safety_screen('wiki', f'task #{args.task_id} headings',
-                                             '\n'.join(near))
-        except Exception:  # noqa: BLE001 - a crashed screen is no verdict, never a pass
-            verdict = None
+        diagnostics_out, diagnostics_err = io.StringIO(), io.StringIO()
+        with (contextlib.redirect_stdout(diagnostics_out) if contain_refusal else contextlib.nullcontext(),
+              contextlib.redirect_stderr(diagnostics_err) if contain_refusal else contextlib.nullcontext()):
+            try:
+                verdict, _tried = _safety_screen('wiki', f'task #{args.task_id} headings',
+                                                 '\n'.join(near))
+            except Exception:  # noqa: BLE001 - a crashed screen is no verdict, never a pass
+                verdict = None
+        if contain_refusal:
+            if verdict is not None and verdict.upper().startswith('UNSAFE:'):
+                print(_SECOND_READER_REFUSAL, file=sys.stderr)
+                raise SystemExit(_EXIT_SAFETY_FLAGGED)
+            sys.stdout.write(diagnostics_out.getvalue())
+            sys.stderr.write(diagnostics_err.getvalue())
         if verdict is None or verdict.upper() != 'SAFE':
             return (f' {len(near)} near-miss header(s) withheld: the safety screen did '
                     f'not judge them SAFE.')
@@ -2967,7 +3174,7 @@ def _wiki_headings(wiki_text: str) -> list[tuple[str, int]]:
     return out
 
 
-def cmd_wiki_get_part(args, wiki_body) -> None:
+def cmd_wiki_get_part(args, wiki_body, *, setting=None, card=None) -> None:
     """`wiki <id> get --headings` / `get --section <H>`: print one slice of the card.
 
     --headings: one line per `## ` heading with its body line count, plus a total
@@ -2986,20 +3193,29 @@ def cmd_wiki_get_part(args, wiki_body) -> None:
             _err('use --headings or --section, not both')
             return
         rows = _wiki_headings(wiki_body)
-        _safety_check_or_die('wiki', f'task #{args.task_id} headings',
-                             '\n'.join(t for t, _ in rows),
-                             getattr(args, 'no_safety', False),
-                             where=f'wiki task #{args.task_id} headings')
         if args.json:
-            _json_out({'task_id': args.task_id, 'chars': len(wiki_body),
-                       'lines': len(wiki_body.splitlines()),
-                       'headings': [{'title': t, 'lines': n} for t, n in rows]})
-            return
-        for title, n in rows:
-            label = title if title == '(preamble)' else f'## {title}'
-            print(f'{n:>5}  {_sanitize_inline(label)}')
-        print(f'total: {len(wiki_body.splitlines())} lines, {len(wiki_body)} chars, '
-              f'{sum(1 for t, _ in rows if t != "(preamble)")} sections')
+            output = json.dumps(
+                {'task_id': args.task_id, 'chars': len(wiki_body),
+                 'lines': len(wiki_body.splitlines()),
+                 'headings': [{'title': t, 'lines': n} for t, n in rows]},
+                indent=2, default=str,
+            ) + '\n'
+        else:
+            lines = []
+            for title, n in rows:
+                label = title if title == '(preamble)' else f'## {title}'
+                lines.append(f'{n:>5}  {_sanitize_inline(label)}')
+            lines.append(f'total: {len(wiki_body.splitlines())} lines, {len(wiki_body)} chars, '
+                         f'{sum(1 for t, _ in rows if t != "(preamble)")} sections')
+            output = '\n'.join(lines) + '\n'
+        _second_reader_read(
+            setting, card, output, 'headings', None, wiki_body,
+            lambda: _safety_check_or_die(
+                'wiki', f'task #{args.task_id} headings', '\n'.join(t for t, _ in rows),
+                getattr(args, 'no_safety', False),
+                where=f'wiki task #{args.task_id} headings',
+            ),
+        )
         return
 
     header = args.section.strip().lstrip('#').strip()
@@ -3008,21 +3224,28 @@ def cmd_wiki_get_part(args, wiki_body) -> None:
         return
     spans = _wiki_exact_sections(wiki_body, header)
     if not spans:
-        hint = _wiki_near_miss_hint(args, wiki_body, header)
+        hint = _wiki_near_miss_hint(
+            args, wiki_body, header,
+            contain_refusal=_second_reader_eligible(setting, card) and setting['mode'] == 'on',
+        )
         _err(f'No section titled exactly "## {header}" on task #{args.task_id}.{hint}')
         return
+    notice = ''
     if len(spans) > 1:
-        _warn(f'"## {header}" appears {len(spans)}x on task #{args.task_id} -- printing '
-              f'the FIRST copy (the one set/replace/delete act on).')
+        notice = (f'Warning: "## {header}" appears {len(spans)}x on task #{args.task_id} -- printing '
+                  f'the FIRST copy (the one set/replace/delete act on).\n')
     body = _wiki_section_body(wiki_body, spans[0]).strip('\n')
-    _safety_check_or_die('wiki', f'task #{args.task_id}', body,
-                         getattr(args, 'no_safety', False),
-                         where=f'wiki task #{args.task_id} section "{header}"')
-    if args.json:
-        _json_out({'task_id': args.task_id, 'section': header, 'body': body,
-                   'copies': len(spans)})
-        return
-    print(body)
+    output = (json.dumps({'task_id': args.task_id, 'section': header, 'body': body,
+                          'copies': len(spans)}, indent=2, default=str)
+              if args.json else body) + '\n'
+    _second_reader_read(
+        setting, card, output, 'section', header, wiki_body,
+        lambda: _safety_check_or_die(
+            'wiki', f'task #{args.task_id}', body, getattr(args, 'no_safety', False),
+            where=f'wiki task #{args.task_id} section "{header}"',
+        ),
+        notice,
+    )
 
 
 def cmd_wiki(args):
@@ -3059,22 +3282,30 @@ def cmd_wiki(args):
         return
 
     if args.action in (None, 'get'):
+        setting = _second_reader_setting(args)
+        card = None
+        if setting:
+            # Failure to confirm origin leaves this read on the original path.
+            with (contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO())):
+                try:
+                    card = _get(f'/api/v1/pat/pm/tasks/{args.task_id}/')
+                except (Exception, SystemExit):  # noqa: BLE001 - origin fetch is optional
+                    card = None
         data = _get(path)
         wiki_body = data.get('wiki', '') if isinstance(data, dict) else (data or '')
         if getattr(args, 'headings', False) or getattr(args, 'section', None):
-            cmd_wiki_get_part(args, wiki_body)
+            cmd_wiki_get_part(args, wiki_body, setting=setting, card=card)
             return
-        _safety_check_or_die(
-            'wiki',
-            f'task #{args.task_id}',
-            wiki_body if isinstance(wiki_body, str) else json.dumps(wiki_body),
-            getattr(args, 'no_safety', False),
-            where=f'wiki task #{args.task_id}',
+        output = (json.dumps(data, indent=2, default=str) if args.json else str(wiki_body)) + '\n'
+        _second_reader_read(
+            setting, card, output, 'wiki', None, wiki_body,
+            lambda: _safety_check_or_die(
+                'wiki', f'task #{args.task_id}',
+                wiki_body if isinstance(wiki_body, str) else json.dumps(wiki_body),
+                getattr(args, 'no_safety', False), where=f'wiki task #{args.task_id}',
+            ),
         )
-        if args.json:
-            _json_out(data)
-            return
-        print(wiki_body)
         return
 
     if args.action not in ('set', 'append', 'replace', 'delete', 'put'):

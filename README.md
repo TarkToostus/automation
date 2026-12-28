@@ -140,6 +140,12 @@ SAFE verdicts are cached per chunk: an unchanged re-read screens nothing, but an
 later chunk boundary, so the chunks from the edit onward re-screen. Its `[safety]` progress lines
 go to stderr.
 
+Optional `second_reader` in `~/.config/tark/config.json` applies only to default-server task/wiki reads.
+Set `command` (argv, absolute executable), `boards` (integer `board_id`/`project_id` pairs),
+`mode` (`trial` keeps today's output; `on` applies verdicts), and `since` (ISO time with zone).
+Invalid settings disable it; profiles, URL overrides and safety bypasses never use it.
+Refusals exit 65; an unanswered second reading exits 75 (retry later).
+
 Found a security issue? Email `security@tarktoostus.ee` rather than opening a public issue.
 
 MIT licensed — see [LICENSE](LICENSE).
