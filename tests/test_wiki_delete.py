@@ -185,7 +185,7 @@ class ScopeErrorSurfacing(unittest.TestCase):
         import urllib.error
         err = urllib.error.HTTPError(
             'http://x/api/v1/pat/pm/tasks/42/wiki/', 403, 'Forbidden', {}, io.BytesIO(payload))
-        with mock.patch.object(tark_cli.urllib.request, 'urlopen', side_effect=err), \
+        with mock.patch.object(tark_cli, '_credential_urlopen', side_effect=err), \
              mock.patch.object(tark_cli, '_get_url', lambda: 'http://x'), \
              mock.patch.object(tark_cli, '_get_pat', lambda: 't'), \
              mock.patch.object(sys, 'stderr', io.StringIO()) as cap:

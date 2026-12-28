@@ -208,7 +208,7 @@ class _Base(unittest.TestCase):
         tark_cli._AEG_ARGS = args
         out, err = io.StringIO(), io.StringIO()
         code = 0
-        transport = (mock.patch.object(urllib.request, 'urlopen', wire) if wire
+        transport = (mock.patch.object(tark_cli, '_credential_urlopen', wire) if wire
                      else mock.patch.object(tark_cli, '_request', server.request))
         with transport, \
                 mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err), \

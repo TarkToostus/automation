@@ -128,6 +128,15 @@ API with a Personal Access Token.
 - **[Command reference](docs/COMMANDS.md)** — every command, auth, output formats, endpoints
 - **[Examples](examples/)** — short scripts: dashboard, time logging, bulk import, weekly report
 
+**Token commands:** `tark_cli tokens` lists your tokens, `tokens scopes` lists scopes,
+`tokens create --name NAME --scope SCOPE` creates one, and `tokens revoke ID` revokes one.
+Run `tark_cli tokens add-scope pm:delete` in a terminal to add delete rights to the
+stored CLI token. It always prompts privately for your web password, preserves the
+existing scopes and expiry, checks the replacement with a PM projects read, and saves
+it to the selected config target. The old token stays active; the command prints how
+to revoke it. Use `--token-id ID` when multiple active tokens share the stored prefix.
+Environment PATs and explicit PAT/URL overrides must be removed first.
+
 **Reading big task wikis.** `tark_cli wiki 123 get --headings` prints each `## ` heading with
 its line count; `tark_cli wiki 123 get --section "DoD"` prints just that section's body (exact
 title; a missing one exits 1 and names the near-misses, safety-screened like the wiki). Read

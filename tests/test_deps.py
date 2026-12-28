@@ -188,7 +188,7 @@ class DepsNotYetDeployedTests(unittest.TestCase):
         from contextlib import redirect_stderr
         # URL + PAT are stubbed so the test never reads the developer's
         # ~/.config/tark or $TARK_URL (CI has neither) - _request itself is real.
-        with mock.patch.object(tark_cli.urllib.request, 'urlopen', raise_404), \
+        with mock.patch.object(tark_cli, '_credential_urlopen', raise_404), \
                 mock.patch.object(tark_cli, '_get_url', lambda: 'https://c2.example'), \
                 mock.patch.object(tark_cli, '_get_pat', lambda: 't'), \
                 redirect_stdout(out), redirect_stderr(err):
