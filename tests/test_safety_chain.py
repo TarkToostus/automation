@@ -330,7 +330,7 @@ class ProviderGeminiAgyTests(_ScreenBase):
         (v, tag), run = self._run_provider('_provider_gemini', _proc(stdout='SAFE'))
         self.assertEqual((v, tag), ('SAFE', 'gemini-ok'))
         argv = run.call_args.args[0]
-        self.assertEqual(argv, ['agy', '--model', 'Gemini 3.8 Flash (High)',
+        self.assertEqual(argv, ['agy', '--model', 'Gemini 4 Neon (High)',
                                 '--disable-slash-commands', '--sandbox',
                                 '-p', 'PROMPT\n\nPAYLOAD'])
         self.assertEqual(argv[-2], '-p')
