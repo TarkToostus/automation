@@ -82,6 +82,7 @@ Usage (examples assume `tark_cli` is on your PATH, e.g. a symlink to tark_cli.py
     tark_cli tokens                         # List PATs (web login / JWT)
     tark_cli tokens scopes                  # Scope -> capability map (+ live-available)
     tark_cli tokens create --name X --scope pm:write [--scope ...] [--expires YYYY-MM-DD]  # Mint a PAT (shown once)
+    tark_cli tokens add-scope pm:delete [--token-id ID]  # Attended rotation of the stored PAT; old PAT stays active
     tark_cli tokens revoke <id> [--yes]     # Revoke a PAT (DESTRUCTIVE)
 
     tark_cli aeg employees|shifts|locations|departments [-d DEPT]   # Workforce catalogue (seat login)
@@ -109,6 +110,7 @@ Auth: TARK_PAT env var (legacy C2_PAT also works), or ~/.config/tark/config.json
 import argparse
 import concurrent.futures
 import contextlib
+import contextvars
 import getpass
 import hashlib
 import io
@@ -314,6 +316,39 @@ def _sanitize_inline(text: str) -> str:
     return _CONTROL_CHARS_RE.sub('', text or '')
 
 
+class _CredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep credentials on their host/port, allowing only an HTTP TLS upgrade."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = headers.get('Location') or headers.get('URI')
+        if location:
+            # Check before urllib handles unsupported schemes or malformed URLs:
+            # their default errors can otherwise include server-supplied text.
+            try:
+                newurl = urllib.parse.urljoin(req.full_url, location)
+                old = urllib.parse.urlsplit(req.full_url)
+                new = urllib.parse.urlsplit(newurl)
+                _ = new.port  # Reject malformed ports before _same_host fills defaults.
+                same_scheme = old.scheme == new.scheme and _same_host(req.full_url, newurl)
+                upgrade = (old.scheme == 'http' and new.scheme == 'https'
+                           and old.hostname == new.hostname)
+                allowed = (new.username is None and new.password is None
+                           and (same_scheme or upgrade))
+            except ValueError:
+                allowed = False
+            if not allowed:
+                # Never include the Location, request URL, headers or body.
+                _err('Unsafe credential redirect blocked: host, port or scheme changed.')
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _credential_urlopen(req, timeout=15):
+    """Use the same redirect policy for PAT, login, JWT and refresh requests."""
+    return urllib.request.build_opener(_CredentialRedirectHandler()).open(req, timeout=timeout)
+
+
 class _SoftHTTPError(Exception):
     """Raised by _request for a status the caller asked to handle itself."""
 
@@ -324,10 +359,12 @@ class _SoftHTTPError(Exception):
 
 
 def _request(method: str, path: str, body: dict | None = None, params: dict | None = None,
-             soft_errors: tuple = (), bearer: str | None = None) -> dict | list:
+             soft_errors: tuple = (), bearer: str | None = None,
+             base_url: str | None = None, expected_status: int | None = None) -> dict | list:
     """PAT-authenticated request. `bearer` substitutes a web-login JWT for the PAT
-    (only `aeg` seat-login mode passes one - see _aeg_session)."""
-    base = _get_url().rstrip('/')
+    (`aeg` seat login or an explicit replacement PAT). `base_url` freezes the
+    destination during attended rotation; `expected_status` constrains its check."""
+    base = (base_url if base_url is not None else _get_url()).rstrip('/')
     url = f'{base}{path}'
 
     if params:
@@ -345,7 +382,9 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _credential_urlopen(req, timeout=15) as resp:
+            if expected_status is not None and resp.status != expected_status:
+                _err(f'Unexpected HTTP status: {resp.status}.')
             raw = resp.read().decode()
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
@@ -387,7 +426,7 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
             if scope_match:
                 _err(f'Token scope missing (403): {_sanitize_inline(str(detail))}. The user may hold the '
                      f'permission; this PAT does not carry the scope. Mint one that does: '
-                     f'`tokens create --scope {scope_match.group(0)}`.')
+                     f'`tokens add-scope {scope_match.group(0)}`.')
             if detail and str(detail).strip() == _DRF_GENERIC_403:
                 _err(f'Seat permission denied (403): {_sanitize_inline(str(detail))} The user behind this '
                      f'PAT lacks the permission (a server before C2 #21421 also sends this for a missing '
@@ -464,14 +503,16 @@ def _put(path: str, body: dict | None = None) -> dict | list:
 # request lifetime only. Do NOT write a password to config or any file.
 # ---------------------------------------------------------------------------
 
-def _jwt_login(username: str, password: str) -> str:
+def _jwt_login(username: str, password: str, *, base_url: str | None = None) -> str:
     """POST /api/v1/auth/ (SimpleJWT PasswordTokenObtainPairView) -> access JWT."""
-    return _jwt_login_payload(username, password)['access']
+    if base_url is None:
+        return _jwt_login_payload(username, password)['access']
+    return _jwt_login_payload(username, password, base_url=base_url)['access']
 
 
-def _jwt_login_payload(username: str, password: str) -> dict:
+def _jwt_login_payload(username: str, password: str, *, base_url: str | None = None) -> dict:
     """The full login response: {access, refresh, user: {..., permissions}}."""
-    base = _get_url().rstrip('/')
+    base = (base_url if base_url is not None else _get_url()).rstrip('/')
     data = json.dumps({'username': username, 'password': password}).encode()
     req = urllib.request.Request(
         f'{base}/api/v1/auth/', data=data,
@@ -479,7 +520,7 @@ def _jwt_login_payload(username: str, password: str) -> dict:
         method='POST',
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _credential_urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read().decode() or '{}')
     except urllib.error.HTTPError as e:
         if e.code in (400, 401):
@@ -495,10 +536,11 @@ def _jwt_login_payload(username: str, password: str) -> dict:
     return payload
 
 
-def _jwt_request(method: str, path: str, access: str, body: dict | None = None) -> dict | list:
+def _jwt_request(method: str, path: str, access: str, body: dict | None = None,
+                 *, base_url: str | None = None) -> dict | list:
     """Authenticated request with a web-login JWT (not a PAT). Used only for the
     /pat/tokens/ management endpoints, which reject PAT auth."""
-    base = _get_url().rstrip('/')
+    base = (base_url if base_url is not None else _get_url()).rstrip('/')
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         f'{base}{path}', data=data,
@@ -510,7 +552,7 @@ def _jwt_request(method: str, path: str, access: str, body: dict | None = None) 
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _credential_urlopen(req, timeout=15) as resp:
             raw = resp.read().decode()
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
@@ -3937,7 +3979,7 @@ def cmd_api(args):
 # ---------------------------------------------------------------------------
 
 def cmd_tokens(args):
-    """PAT management via web login (JWT). Actions: list (default), scopes, create, revoke.
+    """PAT management via web login (JWT). Actions: list (default), scopes, create, add-scope, revoke.
 
     The /pat/tokens/ endpoints reject PAT auth by design - a token must never be
     able to mint or revoke tokens - so these mirror the web UI and
@@ -3949,6 +3991,8 @@ def cmd_tokens(args):
         _tokens_scopes(args)
     elif action == 'create':
         _tokens_create(args)
+    elif action == 'add-scope':
+        _tokens_add_scope(args)
     elif action == 'revoke':
         _tokens_revoke(args)
     else:
@@ -4048,6 +4092,211 @@ def _tokens_create(args):
     print('  |  STORE THIS NOW - the token is shown ONLY ONCE.             |')
     print('  +-------------------------------------------------------------+')
     print(f'\n  {token}\n')
+
+
+def _tokens_add_scope(args):
+    """Attended rotation of one stored PAT. Never emit credentials or HTTP bodies."""
+    scope = getattr(args, 'token_id', None)  # second positional: scope for this action
+    if scope not in _SCOPE_CAPABILITIES:
+        _err('Supply exactly one known scope: tark_cli tokens add-scope <scope>.')
+    for flag in ('pat', 'pat_env', 'url'):
+        if getattr(args, flag, None) is not None:
+            _err(f'tokens add-scope refuses --{flag.replace("_", "-")}; use a stored PAT.')
+    if _PAT_OVERRIDE or _URL_OVERRIDE:
+        _err('tokens add-scope refuses PAT or URL overrides; use a stored PAT.')
+    if any(getattr(args, key, None) for key in ('name', 'scopes', 'expires', 'yes')):
+        _err('tokens add-scope accepts one scope, --user and --token-id; '
+             'create/revoke options do not apply.')
+    # Capture the exact value and location before any login or creation.
+    cfg = _load_config()
+    target = cfg.get('profiles', {}).get(_PROFILE) if _PROFILE else cfg
+    if not isinstance(target, dict):
+        _err('The selected config target does not exist.')
+    stored_url = target.get('url')
+    if not _PROFILE:
+        for var in ('TARK_PAT', 'C2_PAT'):
+            if var in os.environ:
+                _err(f'tokens add-scope refuses ${var}; unset it to update the stored PAT.')
+        for var in ('TARK_URL', 'C2_URL'):
+            if (os.environ.get(var) and stored_url
+                    and _url_host(os.environ[var])[0] != _url_host(stored_url)[0]):
+                _err(f'tokens add-scope refuses ${var}: host differs from the stored url.')
+    elif target.get('pat_env') and target['pat_env'] in os.environ:
+        _err('tokens add-scope refuses the profile pat_env variable $'
+             f'{target["pat_env"]}; unset it to update the stored PAT.')
+    old_pat = target.get('pat')
+    if not isinstance(old_pat, str) or not old_pat:
+        _err('tokens add-scope requires a stored pat in the selected config target.')
+    if not sys.stdin.isatty():
+        _err('tokens add-scope requires a terminal and a hidden password prompt.')
+
+    # Freeze the address from the same snapshot as the stored PAT.
+    base_url = (stored_url if _PROFILE else
+                os.environ.get('TARK_URL') or os.environ.get('C2_URL') or stored_url or DEFAULT_URL)
+    if not base_url:
+        _err('No deployment URL configured for the selected target.')
+    secrets = [old_pat]
+
+    def safe(text):
+        for secret in secrets:
+            if secret:
+                text = text.replace(secret, '[redacted]')
+        text = re.sub(r'tark_pat_[A-Za-z0-9_-]+', '[redacted]', text)
+        return text.encode('ascii', 'backslashreplace').decode('ascii')
+
+    def quiet(call, *pos, **kw):
+        # Helpers may call _err (SystemExit) or include untrusted HTTP bodies.
+        # Discard their output and never forward exception text.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return call(*pos, **kw)
+
+    def revoke_command(token_id):
+        import shlex
+        profile = f' --profile {shlex.quote(_PROFILE)}' if _PROFILE else ''
+        ip = f' --resolve-ip {shlex.quote(args.resolve_ip)}' if args.resolve_ip else ''
+        return f'tark_cli{profile}{ip} tokens revoke {token_id} --user {shlex.quote(username)}'
+
+    try:
+        resolve_ip = args.resolve_ip or (target.get('resolve_ip', '') if _PROFILE else '')
+        if resolve_ip:
+            quiet(_pin_host_ip, resolve_ip, base_url=base_url)
+        username = getattr(args, 'user', None) or target.get('user') or input('Username: ').strip()
+        if not username:
+            _err('Username is required for token management.')
+        host, port = _url_host(base_url)
+        where = f'{host}:{port}' if port not in (None, 80, 443) else host
+        # Never fall back to echoed input if getpass cannot hide the password.
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', getpass.GetPassWarning)
+            password = getpass.getpass(safe(f'Password for {username}@{where}: '))
+        if not password:
+            _err('Password is required for token management.')
+        secrets.append(password)
+        access = quiet(_jwt_login, username, password, base_url=base_url)
+        secrets.append(access)
+    except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001 - never expose credential-bearing errors
+        _err('Login failed or cancelled; tokens add-scope requires a hidden password prompt.')
+
+    path = '/api/v1/pat/tokens/'
+    matches = {}
+    seen = set()
+    try:
+        while path:
+            if path in seen:
+                raise ValueError('Pagination loop')
+            seen.add(path)
+            data = quiet(_jwt_request, 'GET', path, access, base_url=base_url)
+            rows = data['results'] if isinstance(data, dict) else data
+            for row in rows:
+                if row.get('is_active') is True and row.get('prefix') == old_pat[:12]:
+                    if type(row.get('id')) is not int or row['id'] <= 0:
+                        raise ValueError('Invalid token id')
+                    matches[row['id']] = row
+            next_url = data.get('next') if isinstance(data, dict) else None
+            path = ''
+            if next_url:
+                # Follow only this host and this list endpoint; never send JWTs elsewhere.
+                base = base_url.rstrip('/')
+                url = urllib.parse.urlsplit(urllib.parse.urljoin(base + '/api/v1/pat/tokens/', next_url))
+                origin = urllib.parse.urlsplit(base)
+                if (url.scheme, url.netloc, url.path) != (origin.scheme, origin.netloc,
+                                                        '/api/v1/pat/tokens/'):
+                    raise ValueError('Unsafe pagination')
+                if 'user_id' in urllib.parse.parse_qs(url.query):
+                    raise ValueError('Pagination must stay on the logged-in user')
+                path = url.path + ('?' + url.query if url.query else '')
+    except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001 - never expose credential-bearing errors
+        _err('Could not list tokens safely; no token was created.')
+    chosen = getattr(args, 'selected_token_id', None)
+    if chosen is not None:
+        old = matches.get(chosen)
+        if old is None:
+            _err('--token-id must identify an active token matching the stored PAT prefix.')
+    elif not matches:
+        _err('The logged-in user does not own the stored token (no active match).')
+    elif len(matches) > 1:
+        print('Several active tokens match; choose with --token-id <id>:', file=sys.stderr)
+        for token_id, row in sorted(matches.items()):
+            print(safe(f'{token_id}: {row.get("name", "")}'), file=sys.stderr)
+        _err('Ambiguous stored token; no token was created.')
+    else:
+        old = next(iter(matches.values()))
+    old_scopes = old.get('scopes')
+    if not isinstance(old_scopes, list) or not all(isinstance(s, str) for s in old_scopes):
+        _err('Token list did not return valid scopes; no token was created.')
+    if scope in old_scopes:
+        print(f'Stored token already has {scope}; nothing changed.')
+        return
+    if 'expires_at' not in old:
+        _err('Token list did not return expires_at; cannot preserve expiry. No token was created.')
+    scopes = list(dict.fromkeys([*old_scopes, scope]))
+    body = {'name': old['name'], 'scopes': scopes, 'expires_at': old['expires_at']}
+    new_id = None
+    new_pat = None
+    failure = 'Could not create the replacement; config was not overwritten.'
+    try:
+        data = quiet(_jwt_request, 'POST', '/api/v1/pat/tokens/', access, body=body, base_url=base_url)
+        failure = 'Invalid replacement response; config was not overwritten.'
+        if isinstance(data, dict) and type(data.get('id')) is int and data['id'] > 0:
+            new_id = data['id']
+        if new_id is None or new_id == old['id']:
+            new_id = None  # never revoke the old token, even on a malformed response
+            raise ValueError('Missing new token id')
+        new_pat = data.get('token')
+        if not isinstance(new_pat, str) or not new_pat.startswith('tark_pat_'):
+            raise ValueError('Missing token')
+        secrets.append(new_pat)
+        if not isinstance(data.get('scopes'), list) or sorted(data['scopes']) != sorted(scopes):
+            raise ValueError('Granted scopes differ')
+        failure = 'Replacement read check failed; config was not overwritten.'
+        try:
+            quiet(_request, 'GET', '/api/v1/pat/pm/projects/', bearer=new_pat,
+                  params={'page_size': 1}, soft_errors=(403,), base_url=base_url,
+                  expected_status=200)
+        except _SoftHTTPError as exc:
+            if exc.code != 403:
+                raise
+        failure = 'Could not reload or save config; previous config was not overwritten.'
+        fresh = quiet(_load_config)
+        destination = (fresh.get('profiles', {}).get(_PROFILE, {}) if _PROFILE else fresh)
+        if destination.get('pat') != old_pat:
+            failure = 'The stored PAT changed in another process; config was not overwritten.'
+            raise ValueError('Concurrent config change')
+        if destination.get('url') != stored_url:
+            failure = 'The stored address changed in another process; config was not overwritten.'
+            raise ValueError('Concurrent address change')
+        destination['pat'] = new_pat
+        quiet(_save_config, fresh)
+    except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001 - never expose credential-bearing errors
+        if new_id is not None:
+            try:
+                # A save can raise after os.replace has installed the new PAT.
+                # Reload so rollback changes only the selected PAT, not other keys.
+                fresh = quiet(_load_config)
+                destination = (fresh.get('profiles', {}).get(_PROFILE, {}) if _PROFILE else fresh)
+                if isinstance(new_pat, str) and destination.get('pat') == new_pat:
+                    destination['pat'] = old_pat
+                    quiet(_save_config, fresh)
+            except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001 - cleanup must not leak credentials
+                _err(safe(f'New token #{new_id} was not revoked; config may already hold '
+                          f'the new token. If keeping it, revoke old token #{old["id"]}: '
+                          f'{revoke_command(old["id"])}. Otherwise restore the old stored '
+                          f'token first, then revoke new token #{new_id}: '
+                          f'{revoke_command(new_id)}'))
+            try:
+                quiet(_jwt_request, 'DELETE', f'/api/v1/pat/tokens/{new_id}/', access,
+                      base_url=base_url)
+            except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001 - never expose credential-bearing errors
+                print(safe(f'Could not revoke new token #{new_id}. Run: '
+                           f'{revoke_command(new_id)}'), file=sys.stderr)
+        else:
+            print('No usable new token id was returned; check token management for an '
+                  'unclaimed token.', file=sys.stderr)
+        _err(failure)
+    print(safe(f'Created token #{new_id}; added {scope}; saved {CONFIG_FILE}.'))
+    print(safe(f'Old token #{old["id"]} stays active. Revoke it with: '
+               f'{revoke_command(old["id"])}'))
 
 
 def _tokens_revoke(args):
@@ -4249,7 +4498,7 @@ def _aeg_renew(sess: dict) -> None:
             data=json.dumps({'refresh': sess['refresh']}).encode(),
             headers={'Content-Type': 'application/json', 'Accept': 'application/json'}, method='POST')
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _credential_urlopen(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode() or '{}')
             if payload.get('access'):
                 sess['access'] = payload['access']
@@ -5557,11 +5806,58 @@ def cmd_config(args):
 # Arg parser
 # ---------------------------------------------------------------------------
 
+_PARSE_SECRETS = contextvars.ContextVar('parse_secrets', default=())
+
+
+class _CredentialArgumentParser(argparse.ArgumentParser):
+    """Keep argparse diagnostics intact while redacting explicit PAT values."""
+
+    @contextlib.contextmanager
+    def _redacting(self, args):
+        argv = list(sys.argv[1:] if args is None else args)
+        secrets = list(_PARSE_SECRETS.get())
+        for index, arg in enumerate(argv):
+            option, equals, value = arg.partition('=')
+            # Include abbreviations, even when misplaced on a subparser.
+            if option in ('--p', '--pa', '--pat'):
+                if equals:
+                    secrets.append(value)
+                elif index + 1 < len(argv):
+                    value = argv[index + 1]
+                    if (not value.startswith('-') or value == '-'
+                            or self._negative_number_matcher.match(value)):
+                        secrets.append(value)
+        token = _PARSE_SECRETS.set(tuple(secrets))
+        try:
+            yield argv
+        finally:
+            _PARSE_SECRETS.reset(token)
+
+    def parse_args(self, args=None, namespace=None):
+        with self._redacting(args) as argv:
+            return super().parse_args(argv, namespace)
+
+    def parse_known_args(self, args=None, namespace=None):
+        with self._redacting(args) as argv:
+            return super().parse_known_args(argv, namespace)
+
+    def _print_message(self, message, file=None):
+        if message:
+            for secret in sorted(set(_PARSE_SECRETS.get()), key=len, reverse=True):
+                if secret:
+                    # Type/choice errors quote argv with repr(), while unknown
+                    # argument errors use the literal text (including whitespace).
+                    message = message.replace(repr(secret)[1:-1], '[redacted]')
+                    message = message.replace(secret, '[redacted]')
+            message = re.sub(r'tark_pat_[A-Za-z0-9_-]+', '[redacted]', message)
+        super()._print_message(message, file)
+
+
 def build_parser() -> argparse.ArgumentParser:
     # Match prog to the binary name (supports a `tark_cli` symlink on PATH and a
     # direct ./tark_cli.py invocation). Falls back to "tark_cli" to match docs.
     prog_name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else 'tark_cli'
-    parser = argparse.ArgumentParser(
+    parser = _CredentialArgumentParser(
         prog=prog_name,
         description='Tark Platform CLI',
     )
@@ -5943,11 +6239,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--post', help='POST body (JSON string)')
     p.add_argument('--patch', help='PATCH body (JSON string). Use path like "pm/tasks/123"')
 
-    # tokens [list|scopes|create|revoke] - management via web login (JWT)
-    p = sub.add_parser('tokens', help='PAT management via web login (list/scopes/create/revoke)')
-    p.add_argument('action', nargs='?', choices=['list', 'scopes', 'create', 'revoke'],
-                   default='list', help='Default: list. Also scopes|create|revoke.')
-    p.add_argument('token_id', nargs='?', help='Token ID (for revoke)')
+    # tokens [list|scopes|create|add-scope|revoke] - management via web login (JWT)
+    p = sub.add_parser('tokens', help='PAT management via web login (list/scopes/create/add-scope/revoke)')
+    p.add_argument('action', nargs='?', choices=['list', 'scopes', 'create', 'add-scope', 'revoke'],
+                   default='list', help='Default: list. Also scopes|create|add-scope|revoke.')
+    p.add_argument('token_id', nargs='?', help='Token ID for revoke; exactly one scope for add-scope')
+    p.add_argument('--token-id', type=int, dest='selected_token_id',
+                   help='add-scope: choose an active stored-token prefix match by ID')
     p.add_argument('--name', help='create: token name')
     p.add_argument('--scope', action='append', dest='scopes',
                    help='create: scope (repeatable), e.g. --scope pm:write --scope sales:read')
@@ -6039,11 +6337,11 @@ COMMANDS = {
 }
 
 
-def _pin_host_ip(ip: str) -> None:
+def _pin_host_ip(ip: str, *, base_url: str | None = None) -> None:
     """Resolve ONLY the configured URL's host to `ip` (like curl --resolve): the TLS
     handshake still sends and verifies the real host name; other hosts resolve normally."""
     import socket
-    host = urllib.parse.urlsplit(_get_url()).hostname
+    host = urllib.parse.urlsplit(base_url if base_url is not None else _get_url()).hostname
     real_getaddrinfo = socket.getaddrinfo
 
     def getaddrinfo(h, *a, **kw):
@@ -6072,6 +6370,10 @@ def main():
     args = parser.parse_args()
 
     _PROFILE = args.profile or os.environ.get('TARK_PROFILE', '')
+    if args.command == 'tokens' and args.action == 'add-scope':
+        # Attended rotation ignores every password-env setting, even an unset one.
+        _tokens_add_scope(args)
+        return
     if args.url:
         _URL_OVERRIDE = args.url
 

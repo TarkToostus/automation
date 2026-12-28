@@ -75,8 +75,8 @@ class SecondReadingTests(unittest.TestCase):
             mock.patch.object(self.tark, "_get", side_effect=self._get),
             mock.patch.object(self.tark.subprocess, "run", side_effect=self._reader),
             mock.patch.object(
-                self.tark.urllib.request,
-                "urlopen",
+                self.tark,
+                "_credential_urlopen",
                 side_effect=AssertionError("network forbidden"),
             ),
         ):

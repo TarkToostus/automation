@@ -894,7 +894,7 @@ class PromptAndFixtureTests(_ScreenBase):
         out, err = io.StringIO(), io.StringIO()
         code = None
         with self._chain(self._never('codex'), claude), \
-             mock.patch('urllib.request.urlopen', return_value=resp) as urlopen, \
+             mock.patch('tark_cli._credential_urlopen', return_value=resp) as urlopen, \
              mock.patch.object(sys, 'argv', argv), \
              mock.patch.object(sys, 'stdout', out), mock.patch.object(sys, 'stderr', err):
             try:
