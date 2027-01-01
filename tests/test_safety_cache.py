@@ -3,12 +3,14 @@
 Each test sets XDG_CACHE_HOME to a tempdir so we don't touch the real cache.
 """
 import importlib
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # Ensure the automation/ dir is on sys.path so `import _safety_cache` works.
 _AUTOMATION_DIR = str(Path(__file__).resolve().parent.parent)
@@ -76,6 +78,8 @@ class SafetyCacheTests(unittest.TestCase):
             import json as _json
             data = _json.loads((Path(self._tmp.name) / 'tark_cli' / 'safety_verdicts.json').read_text())
             self.assertLessEqual(len(data), self.sc._DEFAULT_CAP)
+            self.assertGreater(len(data), 1)
+            self.assertFalse(self.sc.lookup('wiki', 't0', 'b0'))
             # The 5 oldest should have been evicted; the 5 newest should remain.
             self.assertTrue(self.sc.lookup('wiki', 't14', 'b14'))
         finally:
@@ -90,6 +94,79 @@ class SafetyCacheTests(unittest.TestCase):
         # record_safe should reset and write valid JSON.
         self.sc.record_safe('wiki', 'title', 'body')
         self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+
+    def test_9_title_keyed(self):
+        self.sc.record_safe('wiki', 'title', 'body')
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        self.assertFalse(self.sc.lookup('wiki', 'another title', 'body'))
+
+    def test_10_body_keyed(self):
+        self.sc.record_safe('wiki', 'title', 'body')
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        self.assertFalse(self.sc.lookup('wiki', 'title', 'another body'))
+
+    def test_11_policy_keyed(self):
+        self.sc.record_safe('wiki', 'title', 'body')
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        with patch.object(self.sc, 'SCREEN_POLICY', self.sc.SCREEN_POLICY + '-changed'):
+            self.assertFalse(self.sc.lookup('wiki', 'title', 'body'))
+
+    def test_12_non_safe_verdict_misses(self):
+        self.sc.record_safe('wiki', 'title', 'body')
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        path = Path(self._tmp.name) / 'tark_cli' / 'safety_verdicts.json'
+        data = json.loads(path.read_text())
+        self.assertEqual(len(data), 1)
+        for entry in data.values():
+            entry['verdict'] = 'UNSAFE'
+        path.write_text(json.dumps(data))
+        self.assertFalse(self.sc.lookup('wiki', 'title', 'body'))
+
+    def test_13_disabled_record_creates_no_file(self):
+        with patch.dict(os.environ, {'TARK_SAFETY_CACHE': '0'}):
+            self.sc.record_safe('wiki', 'title', 'body')
+        files = [p for p in Path(self._tmp.name).rglob('*') if p.is_file()]
+        self.assertEqual(files, [])
+
+    def test_14_disabled_record_preserves_files(self):
+        self.sc.record_safe('wiki', 'title', 'body')
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        root = Path(self._tmp.name)
+
+        def snapshot():
+            return {
+                p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in root.rglob('*') if p.is_file()
+            }
+
+        before = snapshot()
+        self.assertTrue(before)
+        with patch.dict(os.environ, {'TARK_SAFETY_CACHE': '0'}):
+            self.sc.record_safe('wiki', 'another title', 'another body')
+        self.assertEqual(snapshot(), before)
+
+    def test_15_record_takes_exclusive_lock(self):
+        if not self.sc._HAS_FCNTL:
+            self.skipTest('file locks unavailable')
+        with patch.object(self.sc.fcntl, 'flock', wraps=self.sc.fcntl.flock) as flock:
+            self.sc.record_safe('wiki', 'title', 'body')
+        # Extra locks and temporary data files are allowed; require an EX lock.
+        self.assertTrue(any(
+            call.args[1] & self.sc.fcntl.LOCK_EX
+            for call in flock.call_args_list
+        ))
+        self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+
+    def test_16_lookup_takes_shared_lock(self):
+        if not self.sc._HAS_FCNTL:
+            self.skipTest('file locks unavailable')
+        self.sc.record_safe('wiki', 'title', 'body')
+        with patch.object(self.sc.fcntl, 'flock', wraps=self.sc.fcntl.flock) as flock:
+            self.assertTrue(self.sc.lookup('wiki', 'title', 'body'))
+        self.assertTrue(any(
+            call.args[1] & self.sc.fcntl.LOCK_SH
+            for call in flock.call_args_list
+        ))
 
 
 if __name__ == '__main__':
