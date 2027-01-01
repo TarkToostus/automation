@@ -142,6 +142,8 @@ its line count; `tark_cli wiki 123 get --section "DoD"` prints just that section
 title; a missing one exits 1 and names the near-misses, safety-screened like the wiki). Read
 the map, then one section.
 
+**Searching tasks.** `tark_cli tasks --search "<words>"` searches task subjects and wikis across everyone's cards (works with `--project`, `--board`, and `--status`; each request takes 20–60s). Searches are capped at 3 pages (150 matches): if more match, those cards are printed with a stderr warning showing how many matched and how to narrow (`--search '"exact phrase"'`, `--project`, `--board`, `--status`). If the server ignores `search`, the command exits with an error instead of listing every task.
+
 **Safety screen.** In an agent session every wiki/task/comment read is screened by an LLM
 before it prints — the WHOLE text, in ≤8,000-char chunks that overlap by 1,000 chars, fail-closed
 if any chunk is unsafe or unjudged. Chain: Claude haiku → Gemini (`GEMINI_BIN`, opt-in) → Codex.

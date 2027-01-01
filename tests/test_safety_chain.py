@@ -64,10 +64,14 @@ class _ScreenBase(unittest.TestCase):
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        for k in list(os.environ):
+            if k.startswith(('TARK_', 'C2_')):
+                os.environ.pop(k, None)
         for k in _SCREEN_ENV:
             os.environ.pop(k, None)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        os.environ['HOME'] = self._tmp.name
         os.environ['XDG_CACHE_HOME'] = self._tmp.name
         os.environ['TARK_SAFETY_CHECK'] = '1'
         for name in ('_safety_cache', 'tark_cli'):
