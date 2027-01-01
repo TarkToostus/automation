@@ -21,6 +21,64 @@ if str(_ROOT) not in sys.path:
 
 import tark_cli
 
+_PLAIN_TASK_SCREEN_TEXT = (
+    'Task fields v2: ["object", [["name", ["text", "Sample title"]], '
+    '["description", ["text", "Sample description"]], '
+    '["project_name", ["text", "Sample project"]], '
+    '["column_name", ["text", "Sample column"]], '
+    '["priority", ["text", "medium"]], '
+    '["assignee_name", ["scalar", null]], '
+    '["stage", ["text", "work"]], '
+    '["updated_at", ["scalar", null]], '
+    '["claim_holder", ["text", "sample-holder"]], '
+    '["claim_token", ["text", "abcdefgh1234"]], '
+    '["claim_expires_at", ["scalar", null]], '
+    '["total_hours", ["scalar", 2]], '
+    '["id", ["scalar", 903]]]]\nReadable fields:\n'
+    '["key"]: name\n["name"]: Sample title\n'
+    '["key"]: description\n["description"]: Sample description\n'
+    '["key"]: project_name\n["project_name"]: Sample project\n'
+    '["key"]: column_name\n["column_name"]: Sample column\n'
+    '["key"]: priority\n["priority"]: medium\n'
+    '["key"]: assignee_name\n'
+    '["key"]: stage\n["stage"]: work\n'
+    '["key"]: updated_at\n'
+    '["key"]: claim_holder\n["claim_holder"]: sample-holder\n'
+    '["key"]: claim_token\n["claim_token"]: abcdefgh1234\n'
+    '["key"]: claim_expires_at\n'
+    '["key"]: total_hours\n'
+    '["key"]: id'
+)
+
+_TIMED_TASK_SCREEN_TEXT = (
+    'Task fields v2: ["object", [["name", ["text", "Sample title"]], '
+    '["description", ["text", "Sample description"]], '
+    '["project_name", ["text", "Sample project"]], '
+    '["column_name", ["text", "Sample column"]], '
+    '["priority", ["text", "medium"]], '
+    '["assignee_name", ["scalar", null]], '
+    '["stage", ["text", "work"]], '
+    '["updated_at", ["validated-machine-value"]], '
+    '["claim_holder", ["text", "sample-holder"]], '
+    '["claim_token", ["text", "abcdefgh1234"]], '
+    '["claim_expires_at", ["validated-machine-value"]], '
+    '["total_hours", ["scalar", 2]], '
+    '["id", ["scalar", 903]]]]\nReadable fields:\n'
+    '["key"]: name\n["name"]: Sample title\n'
+    '["key"]: description\n["description"]: Sample description\n'
+    '["key"]: project_name\n["project_name"]: Sample project\n'
+    '["key"]: column_name\n["column_name"]: Sample column\n'
+    '["key"]: priority\n["priority"]: medium\n'
+    '["key"]: assignee_name\n'
+    '["key"]: stage\n["stage"]: work\n'
+    '["key"]: updated_at\n'
+    '["key"]: claim_holder\n["claim_holder"]: sample-holder\n'
+    '["key"]: claim_token\n["claim_token"]: abcdefgh1234\n'
+    '["key"]: claim_expires_at\n'
+    '["key"]: total_hours\n'
+    '["key"]: id'
+)
+
 
 class SecondReadingTests(unittest.TestCase):
     def setUp(self):
@@ -215,14 +273,14 @@ class SecondReadingTests(unittest.TestCase):
         # Fixed plain-output oracle derived from HEAD before the hook existed.
         wiki = "## Sample\n\nSample body ü.\n\n## Other\n\nOther body.\n"
         records = {
-            "task": ("task", "Sample title", "Sample description", "86ff1bba"),
-            "wiki": ("wiki", "task #903", wiki, "8a3a0ac2"),
-            "section": ("wiki", "task #903", "Sample body ü.", "30c8c30a"),
-            "headings": ("wiki", "task #903 headings", "Sample\nOther", "801cbfaf"),
-            "comments": ("comment", "1 task comments", "Sample comment", "a56957ce"),
-            "email": ("email", "Sample", wiki, "bfb3853c"),
-            "whatsapp": ("whatsapp", "Sample", wiki, "52cbd109"),
-            "team": ("wiki", "Sample", wiki, "1bf834bf"),
+            "task": ("task", "Task fields v2", _PLAIN_TASK_SCREEN_TEXT, "f025d272"),
+            "wiki": ("wiki", "task #903", wiki, "27129f1e"),
+            "section": ("wiki", "task #903", "Sample body ü.", "e11788de"),
+            "headings": ("wiki", "task #903 headings", "Sample\nOther", "364a1898"),
+            "comments": ("comment", "1 task comments", "Sample comment", "b0f48241"),
+            "email": ("email", "Sample", wiki, "e29fa0b4"),
+            "whatsapp": ("whatsapp", "Sample", wiki, "15ebfcd8"),
+            "team": ("wiki", "Sample", wiki, "9c6d026e"),
         }
         outputs = {
             "task": (
@@ -355,6 +413,317 @@ class SecondReadingTests(unittest.TestCase):
                     self.assertEqual(
                         document, {"wiki": self.wiki, "name": "Sample wiki name"}
                     )
+
+    def test_json_task_screens_wiki_and_text_fields(self):
+        original = copy.deepcopy(self.card)
+        marker = "Synthetic refused passage"
+
+        def provider(prompt, payload, timeout):
+            return ("UNSAFE: synthetic refusal" if marker in payload else "SAFE", "stub-ok")
+
+        self.provider.side_effect = provider
+        for field in ("wiki", "name", "description", "project_name", "extra"):
+            for mode in ("off", "trial", "on"):
+                with self.subTest(field=field, mode=mode):
+                    self.card = copy.deepcopy(original)
+                    self.card[field] = (
+                        {"items": [None, 7, {"text": marker}]} if field == "extra" else marker
+                    )
+                    self.setting["mode"] = mode
+                    self.answers["judge"] = "refused"
+                    self._reset_calls()
+                    result = self._off("task", True) if mode == "off" else self._run("task", True)
+                    self.assertEqual(result[:2], (65, b""))
+                    self.assertTrue(any(marker in call.args[1] for call in self.provider.call_args_list))
+                    self.cache_write.assert_not_called()
+
+        self.card = copy.deepcopy(original)
+        self.card["extra"] = {"items": [object()]}
+        self.answers["lookup"] = "clean"
+        self._reset_calls()
+        self.assertEqual(self._run("task", True)[:2], (75, b""))
+        self.assertEqual(self.requests, [])
+        self.provider.assert_not_called()
+
+    def test_own_board_refusal_hint_disk_rule(self):
+        self.config["own_boards"] = [{"board_id": 901, "project_id": 902}]
+        self.answers["judge"] = "refused"
+
+        def assert_disk(error):
+            self.assertIn(b"text on disk through past chats", error)
+            self.assertIn(b"Carry on with other work", error)
+            self.assertIn(b"Do not ask a person to unlock it", error)
+            self.assertNotIn(b"ask a human", error)
+            self.assertNotIn(b"Re-run with", error)
+
+        with mock.patch.object(self.tark, "_agent_session", return_value=True):
+            for kind in ("task", "wiki", "section", "headings"):
+                for mode in ("off", "trial", "on"):
+                    with self.subTest(kind=kind, mode=mode):
+                        self.setting["mode"] = mode
+                        self._reset_calls()
+                        result = self._off(kind) if mode == "off" else self._run(kind)
+                        self.assertEqual(result[:2], (65, b""))
+                        assert_disk(result[2])
+                        self.assertEqual(self.events.count("/api/v1/pat/pm/tasks/903/"), 1)
+
+            self.setting["mode"] = "trial"
+            self.config.pop("own_boards")
+            assert_disk(self._run()[2])  # Reader boards supply the default.
+            self.assertIn(b"ask a human", self._off()[2])
+            self.config["own_boards"] = []
+            self.assertIn(b"ask a human", self._run()[2])
+
+            for boards, board_id in (([], 901), ([{"board_id": 901, "project_id": 902}], 905)):
+                self.config["own_boards"] = boards
+                self.card["board_id"] = board_id
+                self._reset_calls()
+                result = self._off()
+                self.assertEqual(result[:2], (65, b""))
+                self.assertIn(b"ask a human", result[2])
+                self.assertNotIn(b"text on disk", result[2])
+                self.assertEqual(self.events.count("/api/v1/pat/pm/tasks/903/"), bool(boards))
+
+            self.card["board_id"] = 901
+            self.config["own_boards"] = [{"board_id": 901, "project_id": 902}]
+            for failure in (OSError("synthetic lookup failure"), SystemExit(1)):
+                def get(path, *, failure=failure, **params):
+                    if path.endswith("/wiki/"):
+                        return {"wiki": self.wiki}
+                    raise failure
+
+                with mock.patch.object(self.tark, "_get", side_effect=get):
+                    result = self._off()
+                self.assertEqual(result[:2], (65, b""))
+                self.assertIn(b"ask a human", result[2])
+                self.assertNotIn(b"synthetic lookup failure", result[2])
+
+            for overrides in ({"profile": ""}, {"url": "https://default.example"}):
+                self._reset_calls()
+                result = self._off(**overrides)
+                self.assertIn(b"ask a human", result[2])
+                self.assertNotIn("/api/v1/pat/pm/tasks/903/", self.events)
+            with mock.patch.object(self.tark, "_get_url", return_value="https://other.example"):
+                self.assertIn(b"ask a human", self._off()[2])
+
+            self.verdict = "SAFE"
+            for kind in ("task", "wiki", "section", "headings"):
+                for mode in ("off", "trial", "on"):
+                    with self.subTest(passing=kind, mode=mode):
+                        self.setting["mode"] = mode
+                        self._reset_calls()
+                        result = self._off(kind) if mode == "off" else self._run(kind)
+                        self.assertEqual(result[0], 0)
+                        expected = int(kind == "task" or mode != "off")
+                        self.assertEqual(self.events.count("/api/v1/pat/pm/tasks/903/"), expected)
+
+    def test_missing_section_hint_uses_own_board_boundaries(self):
+        self.answers["judge"] = "refused"
+        own = [{"board_id": 901, "project_id": 902}]
+        for agent, boards, board_id in (
+            (True, own, 901), (True, [], 901), (True, own, 905),
+            (False, own, 901),
+        ):
+            with self.subTest(agent=agent, boards=boards, board=board_id):
+                self.config["own_boards"] = boards
+                self.card["board_id"] = board_id
+                with mock.patch.object(self.tark, "_agent_session", return_value=agent):
+                    result = self._run("section", section="Sam")
+                self.assertEqual(result[:2], (65 if board_id == 901 else 1, b""))
+                self.assertEqual(b"text on disk" in result[2], agent and bool(boards) and board_id == 901)
+
+        self.card["board_id"] = 901
+        self.config["own_boards"] = own
+        args = Namespace(task_id=903, no_safety=False)
+        for failure in (False, True):
+            self._reset_calls()
+            out, err = io.StringIO(), io.StringIO()
+            def get(path, *, failure=failure):
+                self.events.append(path)
+                if failure:
+                    raise OSError("synthetic failure")
+                return self.card
+            with (
+                mock.patch.object(self.tark, "_agent_session", return_value=True),
+                mock.patch.object(self.tark, "_get", side_effect=get),
+                mock.patch.object(sys, "stdout", out),
+                mock.patch.object(sys, "stderr", err),
+                self.assertRaises(SystemExit) as caught,
+            ):
+                self.tark._wiki_near_miss_hint(args, self.wiki, "Sam", contain_refusal=True)
+            self.assertEqual(caught.exception.code, 65)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual("text on disk" in err.getvalue(), not failure)
+            self.assertEqual(len(self.events), 2)  # Provider and late metadata lookup.
+
+    def test_own_board_hint_other_refusal_boundaries(self):
+        self.config["own_boards"] = [{"board_id": 901, "project_id": 902}]
+        with mock.patch.object(self.tark, "_agent_session", return_value=True):
+            self.answers["lookup"] = "refused"
+            result = self._run()
+            self.assertEqual(result[:2], (65, b""))
+            self.assertIn(b"text on disk", result[2])
+            self.provider.assert_not_called()
+            self.answers["lookup"] = "unknown"
+            for kind in ("comments", "email", "whatsapp"):
+                result = self._off(kind)
+                self.assertEqual(result[:2], (65, b""))
+                self.assertIn(b"ask a human", result[2])
+                self.assertNotIn(b"text on disk", result[2])
+            for verdict, error, code in ((None, None, 75), (None, ValueError("sample"), 70)):
+                self.verdict, self.first_error = verdict, error
+                result = self._off()
+                self.assertEqual(result[:2], (code, b""))
+                self.assertIn(b"ask a human", result[2])
+                self.assertNotIn(b"text on disk", result[2])
+        self.first_error = None
+        self.verdict = "UNSAFE: sample reason"
+        self.answers["judge"] = "refused"
+        with mock.patch.object(self.tark, "_agent_session", return_value=False):
+            self.assertNotIn(b"text on disk", self._run()[2])
+            self.assertIn(b"Re-run with", self._off()[2])
+
+    def test_task_representation_and_cache_distinguish_structure(self):
+        pairs = (
+            ({"extra": "alpha\n\nbeta"}, {"extra": ["alpha", "beta"]}),
+            ({"first": "alpha", "second": "beta"}, {"first": "alpha\n\nsecond\n\nbeta"}),
+            ({"extra": 1}, {"extra": 2}),
+            ({"extra": True}, {"extra": "true"}),
+            ({"extra": "a\\nb"}, {"extra": "a\nb"}),
+            ({"extra": {"a": "b"}}, {"extra": ["a", "b"]}),
+            ({"updated_at": "2026-01-02T03:04:05Z"},
+             {"updated_at": {"validated-machine-value": True}}),
+        )
+        for first, second in pairs:
+            with self.subTest(first=first, second=second):
+                a = self.tark._task_screen_text(first)
+                b = self.tark._task_screen_text(second)
+                self.assertNotEqual(a, b)
+                self.assertNotEqual(self.tark._sc._key("task", "Task fields v2", a),
+                                    self.tark._sc._key("task", "Task fields v2", b))
+        text = self.tark._task_screen_text({"extra": "Sample ü\npassage"})
+        self.assertIn("Sample ü\npassage", text)
+        self.assertIn(r"\u00fc", text)
+        self.assertIn('"extra"', text)
+
+    def test_machine_values_reuse_approval_but_free_text_is_judged(self):
+        self.verdict = "SAFE"
+        approved = set()
+        original = copy.deepcopy(self.card)
+        def key(mode, title, body):
+            return self.tark._sc._key(mode, title, body)
+        with (
+            mock.patch.object(self.tark._sc, "lookup", side_effect=lambda *args: key(*args) in approved),
+            mock.patch.object(self.tark._sc, "record_safe", side_effect=lambda *args: approved.add(key(*args))),
+        ):
+            for json_output in (False, True):
+                self.card = copy.deepcopy(original)
+                approved.clear()
+                self._reset_calls()
+                self.card.update(updated_at="2026-01-02T03:04:05Z",
+                                 claim_expires_at="2026-01-02T03:04:05Z", claim_token="a" * 32)
+                self.assertEqual(self._off("task", json_output)[0], 0)
+                for field, value in (("updated_at", "2026-01-03T03:04:05.123456+00:00"),
+                                     ("claim_expires_at", "2026-01-04T03:04:05Z"),
+                                     ("claim_token", "b" * 32), ("updated_at", ""),
+                                     ("claim_expires_at", ""), ("claim_token", "")):
+                    self.card[field] = value
+                    self.assertEqual(self._off("task", json_output)[0], 0)
+                    self.provider.assert_called_once()
+                for field, value in (("updated_at", "2026-02-30T03:04:05Z"),
+                                     ("claim_expires_at", "sample text"),
+                                     ("claim_token", "sample token"),
+                                     ("claim_holder", "sample holder")):
+                    self.card[field] = value
+                    self._reset_calls()
+                    self.assertEqual(self._off("task", json_output)[0], 0)
+                    self.provider.assert_called_once()
+                    self.assertIn(value, self.provider.call_args.args[1])
+
+    def test_surrogate_keeps_fixed_refusal_crash_and_unavailable_sentences(self):
+        self.card["project_name"] = "sample \ud800"
+        for verdict, failure, code, sentence in (
+            ("UNSAFE: sample", None, 65, b"The safety screen refused this part."),
+            (None, ValueError("sample"), 70, b"Safety screen crashed for task;"),
+            (None, None, 75, b"Safety screen has no answer for task;"),
+        ):
+            with self.subTest(code=code):
+                self.verdict, self.first_error = verdict, failure
+                with mock.patch.object(self.tark, "_agent_session", return_value=True):
+                    result = self._off("task")
+                self.assertEqual(result[:2], (code, b""))
+                self.assertIn(sentence, result[2])
+                self.assertNotIn(b"sample", result[2])
+
+    def test_surrogate_in_unprinted_field_does_not_fail_plain_task(self):
+        self.verdict = "SAFE"
+        self.card["wiki"] = "sample \ud800"
+        result = self._off("task")
+        self.assertEqual(result[0], 0)
+        self.assertIn(b"Sample title", result[1])
+        self.assertNotIn(b"\\ud800", result[1])
+        self.provider.assert_called_once()
+        self.assertNotIn("wiki", self.provider.call_args.args[1])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX killpg")
+    def test_permission_error_preserves_second_reader_and_own_board_advice(self):
+        self.config["own_boards"] = [{"board_id": 901, "project_id": 902}]
+        provider = self._provider
+        child = mock.Mock(pid=654321, returncode=None, stdout=None, stderr=None,
+                          stdout_thread=None, stderr_thread=None)
+        def registered(*args):
+            answer = provider(*args)
+            stop = self.tark._SAFETY_LOCAL.stop
+            def communicate(**kwargs):
+                stop.refuse('', answer[0], [answer[1]])
+                raise self.tark.subprocess.TimeoutExpired('stub', 0.01)
+            child.communicate.side_effect = communicate
+            with mock.patch.object(self.tark.subprocess, "Popen", return_value=child):
+                self.tark._run_safety_child('stub', lambda cwd: ['stub'], 1, None)
+            return answer
+        with (
+            mock.patch.object(self.tark.os, "killpg", side_effect=PermissionError),
+            mock.patch.object(self.tark, "_agent_session", return_value=True),
+            mock.patch.object(self.provider, "side_effect", registered),
+        ):
+            result = self._off("task")
+            self.assertEqual(result[:2], (65, b""))
+            self.assertIn(b"disk", result[2])
+            child.kill.assert_called_once()
+            self._reset_calls()
+            self.answers["judge"] = "clean"
+            result = self._run("task")
+            self.assertEqual(result[0], 0)
+            self.assertEqual([request["op"] for request in self.requests], ["lookup", "judge"])
+
+    def test_unencodable_new_task_fields_are_unavailable(self):
+        self.verdict = "SAFE"
+        original = copy.deepcopy(self.card)
+        for json_output, field in ((False, "project_name"), (False, "claim_holder"),
+                                   (True, "extra"), (True, "wiki")):
+            self.card = copy.deepcopy(original)
+            self.card[field] = "sample \ud800"
+            self._reset_calls()
+            result = self._off("task", json_output)
+            self.assertEqual(result, (75, b"", b"Error: Second reading has no answer; try later.\n"))
+            self.provider.assert_called_once()
+
+    def test_agent_section_notice_is_withheld_on_failed_reads(self):
+        marker = "Synthetic section marker"
+        self.wiki = f"## {marker}\nSample body.\n## {marker}\nOther body.\n"
+        self.answers["judge"] = "refused"
+        with mock.patch.object(self.tark, "_agent_session", return_value=True):
+            for mode in ("off", "trial", "on"):
+                self.setting["mode"] = mode
+                for verdict, failure, code in (("UNSAFE: " + marker, None, 65),
+                                               (None, None, 75),
+                                               (None, ValueError(marker), 70)):
+                    with self.subTest(mode=mode, code=code):
+                        self.verdict, self.first_error = verdict, failure
+                        result = (self._off("section", section=marker) if mode == "off"
+                                  else self._run("section", section=marker))
+                        self.assertEqual(result[:2], (code, b""))
+                        self.assertNotIn(marker.encode(), result[2])
 
     def test_refusal_text_is_fixed(self):
         self.answers["judge"] = "refused"
@@ -525,13 +894,18 @@ class SecondReadingTests(unittest.TestCase):
         self.card["updated_at"] = "2026-01-02T03:04:00+00:00"
         self.card["claim_expires_at"] = "2026-01-02T03:04:02+00:00"
         self.verdict = "SAFE"
-        expected, stored = self._legacy_expected("task")
+        stored = [mock.call("task", "Task fields v2", _TIMED_TASK_SCREEN_TEXT)]
         expected = (
-            expected[0],
-            expected[1]
-            .replace(b"Stage: work\n", b"Stage: work  Updated: 15s ago\n")
-            .replace(b"token abcdefgh)", b"token abcdefgh, expires 13s ago)"),
-            expected[2],
+            0,
+            (
+                b"\n  #903 Sample title\n"
+                b"  Project: Sample project  Column: Sample column\n"
+                b"  Priority: medium  Assignee: -\n"
+                b"  Stage: work  Updated: 15s ago\n"
+                b"  Claim: sample-holder (token abcdefgh, expires 13s ago)\n"
+                b"  Hours: 2\n\n  Sample description\n\n"
+            ),
+            b"[safety] try provider=stub mode=task hash=561a00bc\n",
         )
         for mode in ("trial", "on"):
             with self.subTest(mode=mode):

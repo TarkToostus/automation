@@ -5,7 +5,7 @@ screen, its cache policy, `wiki get --headings/--section` and the serialized cod
 login (C2 #14865, rows F1-F4, F9, F11, F13).
 
 Offline and deterministic: mocks sit at `_SAFETY_PROVIDERS` (dispatcher),
-`subprocess.run` (provider argv / classification) and `urllib.request.urlopen`
+`_safety_child_run` (provider argv / classification) and `urllib.request.urlopen`
 (T24). No provider binary and no network is ever touched.
 
 PUBLIC repo (F50): decoded fixture text must never reach a test log. Fixture
@@ -19,10 +19,12 @@ import io
 import json
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -112,7 +114,7 @@ class _ScreenBase(unittest.TestCase):
 
     def _run_provider(self, fn_name, proc=None, side_effect=None):
         kwargs = {'side_effect': side_effect} if side_effect else {'return_value': proc}
-        with mock.patch('subprocess.run', **kwargs) as run:
+        with mock.patch.object(self.tark, '_safety_child_run', **kwargs) as run:
             result = getattr(self.tark, fn_name)('PROMPT', 'PAYLOAD', 30)
         return result, run
 
@@ -122,6 +124,32 @@ class _ScreenBase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class SafetyChainTests(_ScreenBase):
+
+    def test_agent_refusals_never_echo_judge_text_or_debug_tails(self):
+        marker = 'Synthetic refused marker'
+        os.environ['SAFETY_CHECK_DEBUG'] = '1'
+        for agent in (False, True):
+            for outcome, expected in (('refused', 65), ('unavailable', 75), ('crash', 70)):
+                with self.subTest(agent=agent, outcome=outcome):
+                    def first(prompt, payload, timeout, *, outcome=outcome):
+                        if outcome == 'crash':
+                            raise ValueError(marker)
+                        proc = _proc(stdout='UNSAFE: ' + marker if outcome == 'refused' else marker,
+                                     stderr=marker, returncode=0 if outcome == 'refused' else 1)
+                        return self.tark._classify_failure('claude', proc)
+                    with (
+                        mock.patch.object(self.tark, '_agent_session', return_value=agent),
+                        self._chain(self._const(None, 'codex-timeout'), first),
+                    ):
+                        code, output, error = self._screen(body=marker + outcome + str(agent),
+                                                          where='section ' + marker)
+                    self.assertEqual((code, output), (expected, ''))
+                    if agent:
+                        self.assertNotIn(marker, error)
+                        if outcome == 'refused':
+                            self.assertIn('The safety screen refused this part.', error)
+                    elif outcome != 'crash':
+                        self.assertIn(marker, error)
 
     def test_first_provider_safe_is_cached(self):
         with self._chain(self._never('codex'), self._const('SAFE', 'claude-ok')):
@@ -559,7 +587,7 @@ class RcGateTests(_ScreenBase):
         self.assertEqual((v, t), ('SAFE', 'codex-ok'))
 
     def test_t7_dispatcher_never_passes_a_nonzero_safe(self):
-        with mock.patch('subprocess.run', return_value=_proc(stdout='SAFE', returncode=1)):
+        with mock.patch.object(self.tark, '_safety_child_run', return_value=_proc(stdout='SAFE', returncode=1)):
             code, out, err = self._screen(body='b-rc')
         self.assertEqual(code, 75)
         self.assertIn('(tried: claude-exit1, codex-exit1, gemini-off)', err)
@@ -677,7 +705,7 @@ class OwnCwdTests(_ScreenBase):
             return _proc(stdout='SAFE')
 
         for fn in ('_provider_codex', '_provider_claude'):
-            with mock.patch('subprocess.run', side_effect=fake_run):
+            with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
                 getattr(self.tark, fn)('PROMPT', 'PAYLOAD', 30)
         self.assertEqual(len(seen), 2)
         for cwd, was_dir, listing in seen:
@@ -694,7 +722,7 @@ class OwnCwdTests(_ScreenBase):
             seen.append(kw['cwd'])
             raise subprocess.TimeoutExpired(argv, 30)
 
-        with mock.patch('subprocess.run', side_effect=fake_run):
+        with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
             self.assertEqual(self.tark._provider_codex('P', 'B', 30), (None, 'codex-timeout'))
         self.assertFalse(os.path.exists(seen[0]))
 
@@ -709,7 +737,7 @@ class OwnCwdTests(_ScreenBase):
             return _proc(stdout='SAFE')
 
         results = []
-        with mock.patch('subprocess.run', side_effect=fake_run):
+        with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
             threads = [threading.Thread(target=lambda: results.append(
                 self.tark._provider_claude('P', 'B', 30))) for _ in range(4)]
             for t in threads:
@@ -752,7 +780,7 @@ class CodexHomeIsolationTests(_ScreenBase):
                 mutate(ch)
             return _proc(stdout='SAFE')
 
-        with mock.patch('subprocess.run', side_effect=fake_run):
+        with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
             result = self.tark._provider_codex('P', 'B', 30)
         self.assertEqual(result, ('SAFE', 'codex-ok'))
         return seen
@@ -810,6 +838,30 @@ class CodexHomeIsolationTests(_ScreenBase):
             os.environ['CODEX_HOME'] = str(live)
             self._capture(mutate=write_through)
             self.assertEqual((live / 'auth.json').read_text(), '{"tokens": "through"}')
+
+    def test_f10_partial_auth_copy_preserves_live_login_and_removes_copy(self):
+        write_bytes = Path.write_bytes
+        copies = []
+
+        def partial_copy(path, data):
+            copies.append(path)
+            write_bytes(path, data[:5])
+            raise OSError('synthetic partial copy failure')
+
+        with tempfile.TemporaryDirectory() as root:
+            live = self._live_home(root)
+            os.environ['CODEX_HOME'] = str(live)
+            original = (live / 'auth.json').read_bytes()
+            with (
+                mock.patch.object(Path, 'symlink_to', side_effect=OSError('synthetic link failure')),
+                mock.patch.object(Path, 'write_bytes', partial_copy),
+                self.assertRaisesRegex(OSError, 'synthetic partial copy failure'),
+                self.tark._codex_auth_only_home(),
+            ):
+                self.fail('incomplete login copy must not reach the child')
+            self.assertEqual((live / 'auth.json').read_bytes(), original)
+            self.assertEqual(len(copies), 1)
+            self.assertFalse(copies[0].exists())
 
 
 # ---------------------------------------------------------------------------
@@ -1093,7 +1145,1322 @@ class FramingTableTests(_ScreenBase):
 # F3 codex login: one child at a time, unique write-back temp
 # ---------------------------------------------------------------------------
 
+class RoundTwoProcessTests(_ScreenBase):
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX killpg')
+    def test_decode_error_does_not_signal_collected_child(self):
+        source = 'import os; os.write(1, bytes([255]))'
+        with mock.patch.object(self.tark.os, 'killpg') as kill:
+            with self.assertRaises(UnicodeDecodeError):
+                self.tark._safety_child_run(
+                    [sys.executable, '-c', source], timeout=2,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding='utf-8')
+            kill.assert_not_called()
+
+    def test_real_child_normal_answer_preserves_stdin_and_stderr(self):
+        source = 'import sys; print(sys.stdin.read()); print("diagnostic", file=sys.stderr)'
+        proc, tag = self.tark._run_safety_child(
+            'stub', lambda cwd: [sys.executable, '-c', source], 2, 'SAFE')
+        self.assertIsNone(tag)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                         (0, 'SAFE\n', 'diagnostic\n'))
+
+    def test_real_child_timeout_is_bounded(self):
+        started = time.monotonic()
+        proc, tag = self.tark._run_safety_child(
+            'stub', lambda cwd: [sys.executable, '-c', 'import time; time.sleep(2)'],
+            0.06, None)
+        self.assertIsNone(proc)
+        self.assertEqual(tag, 'stub-timeout')
+        self.assertLess(time.monotonic() - started, 0.8)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX killpg')
+    def test_stop_twice_permission_error_keeps_refusal_and_budget(self):
+        for refused, expected in ((True, 65), (False, 75)):
+            with self.subTest(refused=refused):
+                self._assert_permission_error(refused, expected)
+
+    def _assert_permission_error(self, refused, expected):
+        ready = threading.Barrier(3, timeout=2)
+        children = []
+        done = [threading.Event(), threading.Event()]
+        def popen(*args, **kwargs):
+            child = mock.Mock(pid=654321 + len(children), returncode=None,
+                              stdout=None, stderr=None,
+                              stdout_thread=None, stderr_thread=None)
+            child.communicate.side_effect = communicate
+            def wait(timeout):
+                child.returncode = -9
+            child.wait.side_effect = wait
+            children.append(child)
+            return child
+        def communicate(*args, **kwargs):
+            if not getattr(threading.current_thread(), 'arrived', False):
+                threading.current_thread().arrived = True
+                ready.wait()
+            time.sleep(0.005)
+            raise subprocess.TimeoutExpired('stub', 0.01)
+        def provider(*args, refused=refused):
+            stop = self.tark._SAFETY_LOCAL.stop
+            def owner(i):
+                self.tark._SAFETY_LOCAL.stop = stop
+                try:
+                    self.tark._safety_child_run(['stub'], timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    done[i].set()
+            for i in range(2):
+                stop.worker(lambda i=i: owner(i))
+            ready.wait()
+            if refused:
+                stop.refuse('', 'UNSAFE: sample', ['stub-ok'])
+                stop.finish()  # a second stop must be harmless
+                return 'UNSAFE: sample', 'stub-ok'
+            stop.wait(1)
+            return None, 'stub-timeout'
+        with (
+            mock.patch.object(self.tark.os, 'killpg', side_effect=PermissionError) as kill,
+            mock.patch.object(subprocess, 'Popen', side_effect=popen),
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.5),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+        ):
+            code, out, _ = self._screen()
+            self.assertTrue(all(event.wait(1) for event in done))
+        self.assertEqual((code, out), (expected, ''))
+        self.assertEqual(kill.call_count, 2)
+        for child in children:
+            child.kill.assert_called_once()
+
+    def test_refusal_drains_worker_cleanup_within_total_limit(self):
+        arrived = threading.Barrier(2, timeout=2)
+        cleaned = threading.Event()
+        calls = iter((False, True))
+        guard = threading.Lock()
+        def provider(*args):
+            with guard:
+                peer = next(calls)
+            arrived.wait()
+            if not peer:
+                return 'UNSAFE: sample', 'stub-ok'
+            stop = self.tark._SAFETY_LOCAL.stop
+            try:
+                stop.wait(2)
+                return None, 'stub-timeout'
+            finally:
+                time.sleep(0.06)  # login write-back after child termination
+                cleaned.set()
+        with (
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark, '_safety_chunks', return_value=['one', 'two']),
+            mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 1),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+        ):
+            started = time.monotonic()
+            code, out, _ = self._screen(body='Sample.\n' * 3000)
+            at_return = cleaned.is_set()
+            elapsed = time.monotonic() - started
+            self.assertTrue(cleaned.wait(2))
+        self.assertEqual((code, out), (65, ''))
+        self.assertTrue(at_return, 'worker cleanup was cut off')
+        self.assertLess(elapsed, 1)
+
+    def test_interrupted_cache_write_leaves_previous_file_whole(self):
+        self.sc.record_safe('wiki', 'old', 'sample')
+        path = self.sc._cache_path()
+        before = path.read_bytes()
+        def partial(data, stream):
+            stream.write('{')
+            stream.flush()
+            raise KeyboardInterrupt
+        with (mock.patch.object(self.sc.json, 'dump', side_effect=partial),
+              self.assertRaises(KeyboardInterrupt)):
+            self.sc.record_safe('wiki', 'new', 'sample')
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.sc.lookup('wiki', 'old', 'sample'))
+
+    def test_launch_and_registration_are_atomic_against_finish(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        child = mock.MagicMock(pid=654321, returncode=0)
+        child.communicate.return_value = ('SAFE', '')
+        errors = []
+        stop = self.tark._SafetyStop()
+        def popen(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return child
+        def run():
+            self.tark._SAFETY_LOCAL.stop = stop
+            try:
+                self.tark._safety_child_run(['stub'], timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            except BaseException as exc:  # noqa: BLE001 - report worker errors by assertion
+                errors.append(type(exc).__name__)
+        def finish():
+            stop.finish()
+            finished.set()
+        with (
+            mock.patch.object(subprocess, 'Popen', side_effect=popen) as spawn,
+            mock.patch.object(self.tark.os, 'killpg', create=True),
+        ):
+            worker = threading.Thread(target=run)
+            worker.start()
+            self.assertTrue(entered.wait(2))
+            closer = threading.Thread(target=finish)
+            closer.start()
+            try:
+                finished_early = finished.wait(0.06)
+            finally:
+                release.set()
+                worker.join(2)
+                closer.join(2)
+            self.assertFalse(finished_early, 'finish overtook an unrecorded launch')
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.tark._SAFETY_LOCAL.stop = stop
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.tark._safety_child_run(['stub'], timeout=1)
+            finally:
+                del self.tark._SAFETY_LOCAL.stop
+            self.assertEqual(spawn.call_count, 1)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX killpg')
+    def test_collection_removal_and_stop_are_serialized(self):
+        collected, release, finished = threading.Event(), threading.Event(), threading.Event()
+        stop = self.tark._SafetyStop()
+        child = mock.MagicMock(pid=654321, returncode=0)
+        errors = []
+        def communicate(*args, **kwargs):
+            collected.set()  # communicate has reaped; removal must be atomic
+            release.wait(2)
+            return 'SAFE', ''
+        child.communicate.side_effect = communicate
+        def run():
+            self.tark._SAFETY_LOCAL.stop = stop
+            try:
+                self.tark._safety_child_run(['stub'], timeout=1)
+            except BaseException as exc:  # noqa: BLE001 - report worker errors by assertion
+                errors.append(type(exc).__name__)
+        def finish():
+            stop.finish()
+            finished.set()
+        with (
+            mock.patch.object(subprocess, 'Popen', return_value=child),
+            mock.patch.object(self.tark.os, 'killpg') as kill,
+        ):
+            child.__enter__.return_value = child
+            worker = threading.Thread(target=run)
+            worker.start()
+            self.assertTrue(collected.wait(2))
+            closer = threading.Thread(target=finish)
+            closer.start()
+            try:
+                finished.wait(0.06)
+                signalled_collected = kill.called
+            finally:
+                release.set()
+                worker.join(2)
+                closer.join(2)
+            self.assertFalse(signalled_collected, 'signalled an already collected child')
+            kill.assert_not_called()
+            self.assertEqual(errors, [])
+
+    def test_windows_timeout_and_refusal_use_child_kill(self):
+        for refused, expected in ((True, 65), (False, 75)):
+            with self.subTest(refused=refused):
+                child = mock.MagicMock(pid=654321, returncode=None)
+                child.__enter__.return_value = child
+                child.wait.side_effect = subprocess.TimeoutExpired('stub', 0.2)
+                child.communicate.side_effect = subprocess.TimeoutExpired('stub', 0.01)
+                def provider(*args, refused=refused, child=child):
+                    if refused:
+                        stop = self.tark._SAFETY_LOCAL.stop
+                        # Exercise the production launch and cancellation together.
+                        def communicate(*args, **kwargs):
+                            stop.refuse('', 'UNSAFE: sample', ['stub-ok'])
+                            raise subprocess.TimeoutExpired('stub', 0.01)
+                        child.communicate.side_effect = communicate
+                    return self.tark._run_safety_child('stub', lambda cwd: ['stub'], 0.01, None)
+                with (
+                    mock.patch.object(self.tark.os, 'name', 'nt'),
+                    mock.patch.object(subprocess, 'Popen', return_value=child),
+                    mock.patch.object(self.tark.os, 'killpg', create=True,
+                                      side_effect=AssertionError('POSIX call on Windows')) as killpg,
+                    mock.patch.object(self.tark, '_sc', None),
+                    mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+                    mock.patch.object(self.tark.tempfile, 'TemporaryDirectory') as tmp,
+                ):
+                    # No Path operations under simulated nt.
+                    tmp.return_value.__enter__.return_value = self._tmp.name
+                    code, out, _ = self._screen()
+                self.assertEqual((code, out), (expected, ''))
+                child.kill.assert_called_once()
+                child.wait.assert_called_once_with(timeout=0.2)
+                killpg.assert_not_called()
+
+    def test_unsafe_first_wins_over_peer_crash_and_timeout_in_both_orders(self):
+        for outcome in ('crash', 'timeout'):
+            for unsafe_first in (True, False):
+                with self.subTest(outcome=outcome, unsafe_first=unsafe_first):
+                    self._assert_refusal_precedence(outcome, unsafe_first)
+
+    def _assert_refusal_precedence(self, outcome, unsafe_first):
+        arrived = threading.Barrier(2, timeout=2)
+        first_done, both_done = threading.Event(), threading.Event()
+        refusal_recorded, expired = threading.Event(), threading.Event()
+        calls = iter((False, True))
+        guard = threading.Lock()
+        completed = []
+        def provider(*args):
+            with guard:
+                peer = next(calls)
+            stop = self.tark._SAFETY_LOCAL.stop
+            arrived.wait()
+            if peer == unsafe_first:
+                self.assertTrue(first_done.wait(2))
+            try:
+                if not peer:
+                    # Only the recorded refusal carries this verdict;
+                    # no future result can mask missing precedence.
+                    stop.refuse(' part=1/2', 'UNSAFE: sample', ['stub-ok'])
+                    refusal_recorded.set()
+                    return None, 'stub-stopped'
+                if outcome == 'crash':
+                    raise ValueError('sample crash')
+                while time.monotonic() < stop.deadline:
+                    time.sleep(0.002)
+                expired.set()
+                return None, 'stub-budget'
+            finally:
+                first_done.set()
+                with guard:
+                    completed.append(peer)
+                    if len(completed) == 2:
+                        both_done.set()
+        real_wait = self.tark.concurrent.futures.wait
+        def collect(*args, **kwargs):
+            # Make both orders deterministic, including a refusal
+            # recorded at expiry before the coordinator closes it.
+            self.assertTrue(both_done.wait(2))
+            return real_wait(*args, **kwargs)
+        fallback = mock.Mock(return_value=('SAFE', 'fallback-ok'))
+        with (
+            mock.patch.object(self.tark, '_safety_cache_call', return_value=False),
+            mock.patch.object(self.sc, 'record_safe') as record,
+            mock.patch.object(self.tark, '_safety_chunks', return_value=['one', 'two']),
+            mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.3),
+            mock.patch.object(self.tark.concurrent.futures, 'wait', side_effect=collect),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS',
+                              [('stub', provider), ('fallback', fallback)]),
+        ):
+            code, out, _ = self._screen(body='Sample.\n' * 3000)
+        self.assertEqual((code, out), (65, ''))
+        self.assertTrue(refusal_recorded.is_set())
+        self.assertEqual(completed, [not unsafe_first, unsafe_first])
+        self.assertEqual(expired.is_set(), outcome == 'timeout')
+        record.assert_not_called()
+        fallback.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX signals/groups')
+    def test_real_refusal_stops_running_second_child_and_descendant(self):
+        ready = Path(self._tmp.name) / 'ready'
+        escaped = Path(self._tmp.name) / 'late'
+        descendant = f'import time,pathlib; time.sleep(0.6); pathlib.Path({str(escaped)!r}).touch()'
+        source = ('import subprocess,sys,time,pathlib; '
+                  f'subprocess.Popen([sys.executable,"-c",{descendant!r}]); '
+                  f'pathlib.Path({str(ready)!r}).touch(); time.sleep(3)')
+        calls = iter((False, True))
+        guard = threading.Lock()
+        peer_done = threading.Event()
+        def provider(*args):
+            with guard:
+                peer = next(calls)
+            if peer:
+                try:
+                    self.tark._run_safety_child('stub', lambda cwd: [sys.executable, '-c', source],
+                                                3, None)
+                    return None, 'stub-timeout'
+                finally:
+                    peer_done.set()
+            until = time.monotonic() + 2
+            while not ready.exists() and time.monotonic() < until:
+                time.sleep(0.005)
+            return 'UNSAFE: sample', 'stub-ok'
+        with (
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark, '_safety_chunks', return_value=['one', 'two']),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+        ):
+            started = time.monotonic()
+            code, out, _ = self._screen(body='Sample.\n' * 3000)
+            self.assertEqual((code, out), (65, ''))
+            self.assertTrue(ready.exists())
+            self.assertTrue(peer_done.is_set())
+            self.assertLess(time.monotonic() - started, 1)
+        time.sleep(0.7)
+        self.assertFalse(escaped.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX signals/groups')
+    def test_repeated_interrupts_stop_all_parts_and_restore_handlers(self):
+        # A separate interpreter keeps real SIGINT/SIGTERM away from the test driver.
+        for signum in (signal.SIGINT, signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, 'SIGHUP') else [])):
+            with self.subTest(signum=signum):
+                source = r'''
+import os, signal, sys, tempfile, threading, time
+from pathlib import Path
+import tark_cli as t
+root = Path(sys.argv[1])
+number = int(sys.argv[2])
+t._sc = None
+t._SAFETY_PARALLEL = 2
+ready = threading.Barrier(3)
+signals = (signal.SIGINT, signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, 'SIGHUP') else []))
+original = {s: signal.getsignal(s) for s in signals}
+count = iter(range(2))
+lock = threading.Lock()
+def provider(*args):
+    with lock:
+        i = next(count)
+    marker = root / str(i)
+    child = ('import os,pathlib,time; pathlib.Path(' + repr(str(marker))
+             + ').write_text(str(os.getpid())); time.sleep(5)')
+    ready.wait(2)
+    try:
+        t._safety_child_run([sys.executable, '-c', child], timeout=5,
+                            stdout=t.subprocess.PIPE, stderr=t.subprocess.PIPE)
+    finally:
+        # Signal again during the cleanup allowance.
+        time.sleep(0.05)
+        (root / ('clean' + str(i))).touch()
+    return None, 'stub-timeout'
+t._SAFETY_PROVIDERS = [('stub', provider)]
+def sender():
+    ready.wait(2)
+    until = time.monotonic() + 2
+    while not all((root / str(i)).exists() for i in range(2)) and time.monotonic() < until:
+        time.sleep(0.005)
+    os.kill(os.getpid(), number)
+    time.sleep(0.02)
+    os.kill(os.getpid(), number)
+threading.Thread(target=sender, daemon=True).start()
+try:
+    t._safety_screen('wiki', 'Sample', 'Sample.\n' * 3000)
+except KeyboardInterrupt:
+    assert number == signal.SIGINT, 'wrong interrupt result'
+except SystemExit as exc:
+    assert number != signal.SIGINT and exc.code == 128 + number, 'wrong exit code'
+else:
+    raise AssertionError('interrupt missing')
+assert all(signal.getsignal(s) == h for s, h in original.items()), 'handler not restored'
+assert all((root / ('clean' + str(i))).exists() for i in range(2)), 'cleanup cut off'
+assert not t._SAFETY_CODEX_LOCK.locked()
+for i in range(2):
+    try:
+        os.kill(int((root / str(i)).read_text()), 0)
+    except ProcessLookupError:
+        continue
+    raise AssertionError('child still running')
+'''
+                with tempfile.TemporaryDirectory() as root:
+                    started = time.monotonic()
+                    proc = subprocess.run([sys.executable, '-c', source, root, str(signum)],
+                                          cwd=_AUTOMATION_DIR, capture_output=True, timeout=4, check=False)
+                    self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
+                    self.assertEqual(proc.stdout, b'')
+                    self.assertLess(time.monotonic() - started, 3)
+
+    def test_worker_thread_does_not_replace_signal_handlers(self):
+        results = []
+        with (
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark.signal, 'signal',
+                              side_effect=AssertionError('handler installed in worker')) as handler,
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS',
+                              [('stub', lambda *args: ('SAFE', 'stub-ok'))]),
+        ):
+            thread = threading.Thread(target=lambda: results.append(self.tark._safety_screen('wiki', 't', 'b')))
+            thread.start()
+            thread.join(2)
+        self.assertEqual(results, [('SAFE', ['stub-ok'])])
+        handler.assert_not_called()
+
+
+class FinalRepairTests(_ScreenBase):
+
+    @unittest.skipUnless(os.name == 'posix', 'requires non-UTF-8 POSIX locale')
+    def test_run_safety_child_unicode_under_c_locale(self):
+        source = r'''
+import locale, sys
+import tark_cli as t
+assert locale.getencoding().lower() in ('ascii', 'ansi_x3.4-1968'), locale.getencoding()
+payload = 'caf\u00e9 \u6f22\u5b57 \U0001f642'
+child = 'import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.buffer.write(data)'
+proc, tag = t._run_safety_child('stub', lambda cwd: [sys.executable, '-c', child], 2, payload)
+assert tag is None, tag
+assert (proc.returncode, proc.stdout, proc.stderr) == (0, payload, payload)
+'''
+        proc = subprocess.run(
+            [sys.executable, '-c', source], cwd=_AUTOMATION_DIR,
+            env={**os.environ, 'LC_ALL': 'C', 'PYTHONUTF8': '0',
+                 'PYTHONCOERCECLOCALE': '0'}, capture_output=True, timeout=5, check=False)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b'', b''))
+
+    def test_directory_permission_error_after_timeout_tries_next_judge(self):
+        temporary = tempfile.TemporaryDirectory
+        os.environ['CODEX_HOME'] = str(Path(self._tmp.name) / 'synthetic-login')
+        for prefix in ('tark-safety-', 'tark-safety-home-'):
+            with self.subTest(prefix=prefix):
+                roots, failures, auth_at_cleanup = [], [], []
+
+                class BusyDirectory(temporary):
+                    @classmethod
+                    def _rmtree(cls, name, ignore_errors=False, *, _prefix=prefix,
+                                _failures=failures, _auth=auth_at_cleanup, **kwargs):
+                        if Path(name).name.startswith(_prefix):
+                            _failures.append(name)
+                            _auth.extend(Path(name).rglob('auth.json'))
+                            try:
+                                raise PermissionError('synthetic busy folder')
+                            except PermissionError:
+                                if not ignore_errors:
+                                    raise
+                        else:
+                            super()._rmtree(name, ignore_errors=ignore_errors, **kwargs)
+
+                def directory(*args, _roots=roots, **kwargs):
+                    result = BusyDirectory(*args, **kwargs)
+                    _roots.append(result.name)
+                    return result
+
+                def timeout(argv, **kwargs):
+                    # Mimic a login refresh that replaces the auth symlink.
+                    auth = Path(kwargs['env']['CODEX_HOME']) / 'auth.json'
+                    auth.unlink(missing_ok=True)
+                    auth.write_text('{"synthetic": true}', encoding='utf-8')
+                    raise subprocess.TimeoutExpired(argv, 0.01)
+
+                fallback = self._const('SAFE', 'fallback-ok')
+                with (
+                    mock.patch.object(tempfile, 'TemporaryDirectory', side_effect=directory),
+                    mock.patch.object(self.tark, '_safety_child_run', side_effect=timeout),
+                    mock.patch.object(self.tark, '_sc', None),
+                    mock.patch.object(self.tark, '_SAFETY_PROVIDERS',
+                                      [('codex', self.tark._provider_codex), ('fallback', fallback)]),
+                ):
+                    try:
+                        result = self._screen()
+                    finally:
+                        for root in roots:
+                            temporary._rmtree(root, ignore_errors=True)
+                self.assertEqual(result[:2], (None, ''))
+                fallback.assert_called_once()
+                self.assertTrue(failures, 'folder removal failure was not exercised')
+                self.assertEqual(auth_at_cleanup, [], 'login survived explicit cleanup')
+
+    def _blocked_launch_early_stop(self, signum=None):
+        entered, release, done = (threading.Event() for _ in range(3))
+        child = mock.Mock(returncode=0, stdout=None, stderr=None)
+
+        def popen(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return child
+
+        def provider(prompt, payload, timeout):
+            if payload.endswith('first'):
+                try:
+                    self.tark._run_safety_child('stub', lambda cwd: ['stub'], 30, None)
+                    return None, 'stub-timeout'
+                finally:
+                    done.set()
+            self.assertTrue(entered.wait(2))
+            if signum is not None:
+                os.kill(os.getpid(), signum)
+                release.wait(3)
+                return None, 'stub-timeout'
+            return 'UNSAFE: sample refusal', 'stub-ok'
+
+        with (
+            mock.patch.object(subprocess, 'Popen', side_effect=popen),
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark, '_SAFETY_PAYLOAD_MAX', 600),
+            mock.patch.object(self.tark, '_safety_chunks', return_value=['first', 'second']),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+        ):
+            started = time.monotonic()
+            try:
+                code, out, _ = self._screen(body='x' * 700)
+                elapsed = time.monotonic() - started
+                before_release = not release.is_set() and not done.is_set()
+            finally:
+                release.set()
+                self.assertTrue(done.wait(2))
+        self.assertEqual((code, out), (65 if signum is None else 128 + signum, ''))
+        self.assertLess(elapsed, 1.1)
+        self.assertTrue(before_release)
+
+    def test_blocked_launch_refusal_uses_cleanup_allowance(self):
+        self._blocked_launch_early_stop()
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX signals')
+    def test_blocked_launch_sigterm_uses_cleanup_allowance(self):
+        self._blocked_launch_early_stop(signal.SIGTERM)
+
+    def test_thread_start_failure_preserves_recorded_refusal(self):
+        for multipart in (False, True):
+            with self.subTest(multipart=multipart):
+                stop = self.tark._SafetyStop()
+                requested, refused = threading.Event(), threading.Event()
+
+                def peer(requested=requested, refused=refused, stop=stop):
+                    if requested.wait(2):
+                        stop.refuse(' part=2/2', 'UNSAFE: sample refusal', ['peer-ok'])
+                        refused.set()
+
+                thread = threading.Thread(target=peer)
+                thread.start()
+
+                def failed_start(worker, requested=requested, refused=refused):
+                    requested.set()
+                    self.assertTrue(refused.wait(2))
+                    raise RuntimeError('synthetic thread start failure')
+
+                try:
+                    with (
+                        mock.patch.object(self.tark, '_SafetyStop', return_value=stop),
+                        mock.patch.object(threading.Thread, 'start', failed_start),
+                        mock.patch.object(self.tark, '_sc', None),
+                        mock.patch.object(self.tark, '_SAFETY_PAYLOAD_MAX', 600),
+                        mock.patch.object(self.tark, '_safety_chunks',
+                                          return_value=['first', 'second']) as chunks,
+                    ):
+                        result = self._screen(body='x' * 700 if multipart else 'b')
+                finally:
+                    thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(result[:2], (65, ''))
+                self.assertEqual(chunks.call_count, int(multipart))
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'requires SIGHUP')
+    def test_ignored_sighup_stays_ignored(self):
+        original = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        seen = []
+
+        def provider(*args):
+            seen.append(signal.getsignal(signal.SIGHUP))
+            os.kill(os.getpid(), signal.SIGHUP)
+            return 'SAFE', 'stub-ok'
+
+        try:
+            with (
+                mock.patch.object(self.tark, '_sc', None),
+                mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+            ):
+                result = self._screen()
+                restored = signal.getsignal(signal.SIGHUP)
+        finally:
+            signal.signal(signal.SIGHUP, original)
+        self.assertEqual(result[:2], (None, ''))
+        self.assertEqual(seen, [signal.SIG_IGN])
+        self.assertEqual(restored, signal.SIG_IGN)
+
+
+class RestartProcessTests(_ScreenBase):
+
+    def _large_input(self, expire_first=False):
+        payload = 'Sample ü漢🙂\n' * 25000
+        expected = payload.replace('\n', os.linesep).encode('utf-8')
+        self.assertGreaterEqual(len(expected), 200 * 1024)
+        source = ('import hashlib,json,os,sys,time; time.sleep(0.08); '
+                  'data=sys.stdin.buffer.read(); '
+                  'print(json.dumps([len(data),hashlib.sha256(data).hexdigest(),os.listdir()])); '
+                  'print("diagnostic",file=sys.stderr)')
+        communicate = subprocess.Popen.communicate
+        attempts = []
+        files = []
+        temporary = tempfile.TemporaryFile
+        def private_file(*args, **kwargs):
+            fh = temporary(*args, **kwargs)
+            files.append(fh)
+            if os.name == 'posix':
+                self.assertEqual(os.fstat(fh.fileno()).st_mode & 0o777, 0o600)
+            return fh
+        def attempt(child, *args, **kwargs):
+            attempts.append(True)
+            if expire_first and len(attempts) == 1:
+                raise subprocess.TimeoutExpired(child.args, 0.02)
+            return communicate(child, *args, **kwargs)
+        with (
+            tempfile.TemporaryDirectory() as cwd,
+            mock.patch.object(subprocess.Popen, 'communicate', attempt),
+            mock.patch.object(tempfile, 'TemporaryFile', side_effect=private_file),
+        ):
+            try:
+                proc = self.tark._safety_child_run(
+                    [sys.executable, '-c', source], timeout=2, input=payload,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding='utf-8', cwd=cwd)
+            except subprocess.TimeoutExpired:
+                self.fail('complete input was not delivered before the deadline')
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout),
+                         [len(expected), hashlib.sha256(expected).hexdigest(), []])
+        self.assertEqual(proc.stderr, 'diagnostic\n')
+        self.assertTrue(files, 'stdin was not backed by a private temporary file')
+        self.assertTrue(all(fh.closed for fh in files))
+        self.assertGreater(len(attempts), 1)
+
+    def test_large_unicode_stdin_is_complete_after_delayed_read(self):
+        self._large_input()
+
+    def test_first_communication_expiry_before_any_input_write(self):
+        self._large_input(expire_first=True)
+
+    def test_temporary_input_is_closed_after_stop(self):
+        files = []
+        temporary = tempfile.TemporaryFile
+        def private_file(*args, **kwargs):
+            fh = temporary(*args, **kwargs)
+            files.append(fh)
+            return fh
+        with mock.patch.object(tempfile, 'TemporaryFile', side_effect=private_file):
+            proc, tag = self.tark._run_safety_child(
+                'stub', lambda cwd: [sys.executable, '-c', 'import time; time.sleep(2)'],
+                0.06, 'Sample private input')
+        self.assertIsNone(proc)
+        self.assertEqual(tag, 'stub-timeout')
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].closed)
+        if isinstance(files[0].name, str):
+            self.assertFalse(Path(files[0].name).exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows transport')
+    def test_native_windows_large_unicode_file_transport(self):
+        self._large_input(expire_first=True)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX killpg')
+    def test_decode_reap_gap_cancellation_never_signals_collected_pid(self):
+        for refused, expected in ((False, 70), (True, 65)):
+            with self.subTest(refused=refused):
+                self._assert_decode_gap(refused, expected)
+
+    def _assert_decode_gap(self, refused, expected):
+        reaped, requested, cancelled = (threading.Event() for _ in range(3))
+        owner = []
+        child = mock.Mock(pid=654321, returncode=None, stdout=None, stderr=None,
+                          stdout_thread=None, stderr_thread=None)
+        original_init = self.tark._SafetyStop.__init__
+        peers = []
+        def init(stop):
+            original_init(stop)
+            lock = stop.lock
+            class GapLock:
+                def __enter__(self):
+                    return lock.__enter__()
+                def __exit__(self, *exc):
+                    result = lock.__exit__(*exc)
+                    if owner and threading.current_thread() is owner[0] and reaped.is_set():
+                        self_outer.assertTrue(cancelled.wait(1), 'cancellation did not finish')
+                    return result
+            stop.lock = GapLock()
+            def cancel():
+                if not reaped.wait(2):
+                    return
+                requested.set()
+                try:
+                    if refused:
+                        stop.refuse('', 'UNSAFE: sample', ['stub-ok'])
+                finally:
+                    cancelled.set()
+            peer = threading.Thread(target=cancel, daemon=True)
+            peers.append(peer)
+            peer.start()
+        self_outer = self
+        def communicate(*args, **kwargs):
+            owner.append(threading.current_thread())
+            child.returncode = 0  # communicate reaped before decoding
+            reaped.set()
+            self.assertTrue(requested.wait(1))
+            raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'sample')
+        child.communicate.side_effect = communicate
+        def provider(*args):
+            self.tark._safety_child_run(['stub'], timeout=2)
+            return 'SAFE', 'stub-ok'
+        fallback = mock.Mock(return_value=('SAFE', 'fallback-ok'))
+        with (
+            mock.patch.object(self.tark._SafetyStop, '__init__', init),
+            mock.patch.object(subprocess, 'Popen', return_value=child),
+            mock.patch.object(self.tark.os, 'killpg') as kill,
+            mock.patch.object(self.tark, '_sc', None),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS',
+                              [('stub', provider), ('fallback', fallback)]),
+        ):
+            code, out, _ = self._screen()
+            for peer in peers:
+                peer.join(2)
+        self.assertEqual((code, out), (expected, ''))
+        self.assertTrue(cancelled.is_set())
+        kill.assert_not_called()
+        child.kill.assert_not_called()
+        fallback.assert_not_called()
+
+    def test_blocked_launch_returns_before_release_and_stops_late_child(self):
+        entered, release, stopped, done = (threading.Event() for _ in range(4))
+        child = mock.Mock(pid=654321, returncode=None, stdout=None, stderr=None,
+                          stdout_thread=None, stderr_thread=None)
+        child.kill.side_effect = stopped.set
+        def wait(timeout):
+            child.returncode = -9
+        child.wait.side_effect = wait
+        def popen(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return child
+        def provider(*args):
+            try:
+                proc, tag = self.tark._run_safety_child('stub', lambda cwd: ['stub'], 1, 'Sample')
+                return (None, tag) if proc is None else ('SAFE', 'stub-ok')
+            finally:
+                done.set()
+        with (
+            mock.patch.object(subprocess, 'Popen', side_effect=popen) as spawn,
+            mock.patch.object(self.tark.os, 'killpg', create=True, side_effect=PermissionError),
+            mock.patch.object(self.sc, 'lookup', return_value=False),
+            mock.patch.object(self.sc, 'record_safe') as record,
+            mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.2),
+            mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]),
+        ):
+            started = time.monotonic()
+            try:
+                code, out, _ = self._screen()
+                elapsed = time.monotonic() - started
+                returned_before_release = not done.is_set()
+            finally:
+                release.set()
+                self.assertTrue(done.wait(2))
+            self.assertTrue(entered.is_set())
+            self.assertEqual((code, out), (75, ''))
+            self.assertLess(elapsed, 0.6)
+            self.assertTrue(returned_before_release)
+            self.assertTrue(stopped.is_set())
+            child.communicate.assert_not_called()
+            child.kill.assert_called_once()
+            record.assert_not_called()
+            self.assertEqual(spawn.call_count, 1)
+
+    def test_destination_is_closed_before_cache_replace(self):
+        path = self.sc._cache_path()
+        opened = []
+        path_open, replace = Path.open, os.replace
+        def tracked_open(p, *args, **kwargs):
+            fh = path_open(p, *args, **kwargs)
+            if p == path:
+                opened.append(fh)
+            return fh
+        def guarded_replace(src, dst):
+            self.assertTrue(opened, 'destination was not read')
+            self.assertTrue(all(fh.closed for fh in opened), 'destination still open at replace')
+            return replace(src, dst)
+        with (
+            mock.patch.object(Path, 'open', tracked_open),
+            mock.patch.object(self.sc.os, 'replace', side_effect=guarded_replace) as replaced,
+        ):
+            self.sc.record_safe('wiki', 'Sample', 'First passage')
+            self.sc.record_safe('wiki', 'Sample', 'Second passage')
+        self.assertEqual(replaced.call_count, 2)
+        self.assertTrue(self.sc.lookup('wiki', 'Sample', 'First passage'))
+        self.assertTrue(self.sc.lookup('wiki', 'Sample', 'Second passage'))
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows cache replacement')
+    def test_native_windows_cache_record_and_lookup(self):
+        self.sc.record_safe('wiki', 'Sample', 'First passage')
+        self.sc.record_safe('wiki', 'Sample', 'Second passage')
+        self.assertTrue(self.sc.lookup('wiki', 'Sample', 'First passage'))
+        self.assertTrue(self.sc.lookup('wiki', 'Sample', 'Second passage'))
+
+    def test_previous_runner_policy_cannot_bypass_judgment(self):
+        with mock.patch.object(self.sc, 'SCREEN_POLICY', 'full-chunked-overlap-v2'):
+            self.sc.record_safe('wiki', 'Sample', 'Sample passage')
+            self.assertTrue(self.sc.lookup('wiki', 'Sample', 'Sample passage'))
+        provider = mock.Mock(return_value=('UNSAFE: sample', 'stub-ok'))
+        with mock.patch.object(self.tark, '_SAFETY_PROVIDERS', [('stub', provider)]):
+            code, out, _ = self._screen(title='Sample', body='Sample passage')
+        self.assertEqual((code, out), (65, ''))
+        provider.assert_called_once()
+
+    def test_live_reader_streams_are_not_closed_after_wrapper_collection(self):
+        child = mock.Mock(pid=654321, returncode=None, stdout_thread=None, stderr_thread=None)
+        for name in ('stdout', 'stderr'):
+            reader = mock.Mock()
+            reader.is_alive.return_value = True
+            setattr(child, name + '_thread', reader)
+            getattr(child, name).close.side_effect = AssertionError('live reader stream closed')
+        def wait(timeout):
+            child.returncode = -9
+        child.wait.side_effect = wait
+        child.communicate.side_effect = subprocess.TimeoutExpired('stub', 0.01)
+        with (
+            mock.patch.object(subprocess, 'Popen', return_value=child),
+            mock.patch.object(self.tark.os, 'name', 'nt'),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            self.tark._safety_child_run(['stub'], timeout=0.03,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child.kill.assert_called_once()
+        child.wait.assert_called_once_with(timeout=0.2)
+        child.stdout.close.assert_not_called()
+        child.stderr.close.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'native Windows inherited pipe cleanup')
+    def test_native_windows_descendant_pipes_release_codex_lock_within_budget(self):
+        source = r'''
+import os, signal, subprocess, sys, threading, time
+from pathlib import Path
+import tark_cli as t
+root, refused = Path(sys.argv[1]), sys.argv[2] == '1'
+os.environ['CODEX_HOME'] = str(root / 'login')
+(root / 'login').mkdir()
+t._sc = None
+t._SAFETY_TOTAL_BUDGET = 0.6
+t._SAFETY_PARALLEL = 2
+t._safety_chunks = lambda *a: ['one', 'two']
+real_run = t._run_safety_child
+wrapper = ('import subprocess,sys,time,pathlib; '
+           'p=subprocess.Popen([sys.executable,"-c","import time; time.sleep(3)"]); '
+           + 'pathlib.Path(' + repr(str(root / 'pid')) + ').write_text(str(p.pid)); '
+           + 'time.sleep(5)')
+def run(name, build, timeout, text, homes=None):
+    return real_run(name, lambda cwd: [sys.executable, '-c', wrapper], timeout, text, homes)
+t._run_safety_child = run
+def provider(prompt, payload, timeout):
+    if payload.endswith('two'):
+        stop = t._SAFETY_LOCAL.stop
+        return t._provider_codex(prompt, payload, timeout, deadline=stop.deadline, stop=stop)
+    until = time.monotonic() + 2
+    while not (root / 'pid').exists() and time.monotonic() < until:
+        time.sleep(0.005)
+    assert (root / 'pid').exists(), 'wrapper did not launch'
+    if refused:
+        return 'UNSAFE: sample', 'stub-ok'
+    t._SAFETY_LOCAL.stop.wait(2)
+    return None, 'stub-timeout'
+t._SAFETY_PROVIDERS = [('stub', provider)]
+started = time.monotonic()
+try:
+    t._safety_check_or_die('wiki', 'Sample', 'Sample.\n' * 3000, False)
+except SystemExit as exc:
+    assert exc.code == (65 if refused else 75), 'wrong safety exit'
+else:
+    raise AssertionError('unjudged content passed')
+try:
+    assert time.monotonic() - started < 0.9, 'cleanup exceeded allowance'
+    assert t._SAFETY_CODEX_LOCK.acquire(timeout=0.1), 'Codex lock retained'
+    t._SAFETY_CODEX_LOCK.release()
+finally:
+    if (root / 'pid').exists():
+        try:
+            os.kill(int((root / 'pid').read_text()), signal.SIGTERM)
+        except OSError:
+            pass
+'''
+        for refused in (False, True):
+            with self.subTest(refused=refused), tempfile.TemporaryDirectory() as root:
+                proc = subprocess.run([sys.executable, '-c', source, root, str(int(refused))],
+                                      cwd=_AUTOMATION_DIR, capture_output=True, timeout=4,
+                                      check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors='replace'))
+                self.assertEqual(proc.stdout, b'')
+
+
 class CodexSerializedTests(_ScreenBase):
+
+    def test_total_budget_caps_serialized_codex_fallback(self):
+        for unsafe_first in (False, True):
+            with self.subTest(unsafe_first=unsafe_first):
+                if unsafe_first:
+                    self._assert_refusal_wins_concurrently()
+                now, calls, child_timeouts = [0.0], [0], []
+                clock = mock.Mock()
+                clock.monotonic.side_effect = lambda now=now: now[0]
+
+                def claude(prompt, payload, timeout, *, now=now, calls=calls,
+                           unsafe_first=unsafe_first):
+                    calls[0] += 1
+                    now[0] += min(1, timeout)
+                    if unsafe_first and calls[0] == 1:
+                        return 'UNSAFE: synthetic refusal', 'claude-ok'
+                    return None, 'claude-timeout'
+
+                def child(argv, *, now=now, child_timeouts=child_timeouts, **kwargs):
+                    timeout = kwargs['timeout']
+                    child_timeouts.append(timeout)
+                    now[0] += timeout
+                    if timeout < 30:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    return _proc(stdout='SAFE')
+
+                with (
+                    mock.patch.object(self.tark, 'time', clock, create=True),
+                    mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 75, create=True),
+                    mock.patch.object(self.tark, '_SAFETY_PARALLEL', 1),
+                    mock.patch.object(self.tark._sc, 'lookup', return_value=False),
+                    mock.patch.object(self.tark._sc, 'record_safe') as record,
+                    mock.patch.object(self.tark, '_codex_auth_only_home') as home,
+                    mock.patch.object(self.tark, '_safety_child_run', side_effect=child),
+                    self._chain(self.tark._provider_codex, claude),
+                ):
+                    home.return_value.__enter__.return_value = {}
+                    code, out, _ = self._screen(body='Synthetic body.\n' * 3000)
+                self.assertEqual((code, out), (65 if unsafe_first else 75, ''))
+                self.assertLessEqual(now[0], 75)
+                self.assertTrue(all(0 < timeout <= 30 for timeout in child_timeouts))
+                if not unsafe_first:
+                    self.assertGreaterEqual(len(child_timeouts), 2)
+                    self.assertLess(child_timeouts[-1], 30)
+                self.assertFalse(any(len(call.args[2]) > 8000 for call in record.call_args_list))
+
+        for acquired in (False, True):
+            with self.subTest(lock_acquired=acquired):
+                now = [0.0]
+                clock = mock.Mock()
+                clock.monotonic.side_effect = lambda now=now: now[0]
+                lock = mock.MagicMock()
+
+                def acquire(*, timeout, now=now, acquired=acquired):
+                    self.assertLessEqual(timeout, 5)
+                    now[0] += timeout
+                    return acquired
+
+                lock.acquire.side_effect = acquire
+                with (
+                    mock.patch.object(self.tark, 'time', clock, create=True),
+                    mock.patch.object(self.tark, '_SAFETY_CODEX_LOCK', lock),
+                    mock.patch.object(self.tark, '_codex_auth_only_home') as home,
+                    mock.patch.object(self.tark, '_run_safety_child') as child,
+                ):
+                    home.return_value.__enter__.return_value = {}
+                    result = self.tark._provider_codex('prompt', 'payload', 2, deadline=5)
+                self.assertEqual(result, (None, 'codex-budget'))
+                lock.acquire.assert_called_once()
+                self.assertEqual(lock.release.call_count, int(acquired))
+                child.assert_not_called()
+
+    def _assert_refusal_wins_concurrently(self):
+        for outcome in ('fallback', 'timeout', 'crash'):
+            arrived = threading.Barrier(2, timeout=2)
+            refused = threading.Event()
+            peer_done = threading.Event()
+            guard = threading.Lock()
+            calls = [0]
+            now = [0.0]
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda now=now: now[0]
+            stop_seen = threading.Event()
+            all_done = threading.Event()
+            completed = [0]
+
+            def first(prompt, payload, timeout, *, guard=guard, calls=calls, arrived=arrived,
+                      refused=refused, stop_seen=stop_seen, now=now, outcome=outcome,
+                      peer_done=peer_done):
+                with guard:
+                    calls[0] += 1
+                    number = calls[0]
+                arrived.wait()
+                if number == 1:
+                    refused.set()
+                    return 'UNSAFE: synthetic refusal', 'claude-ok'
+                refused.wait(2)
+                # Wait until the dispatcher has observed the first refusal.
+                stop_seen.wait(2)
+                try:
+                    now[0] = 1 if outcome == 'fallback' else 75
+                    if outcome == 'crash':
+                        raise ValueError('synthetic crash')
+                    return None, 'claude-timeout'
+                finally:
+                    peer_done.set()
+
+            original = self.tark._safety_screen_one
+            def screen_one(*args, original=original, stop_seen=stop_seen, guard=guard,
+                           completed=completed, all_done=all_done, **kwargs):
+                try:
+                    result = original(*args, **kwargs)
+                    if result[0] and result[0].startswith('UNSAFE:'):
+                        stop_seen.set()
+                    return result
+                finally:
+                    with guard:
+                        completed[0] += 1
+                        if completed[0] == 2:
+                            all_done.set()
+
+            fallback = self._never('codex')
+            with (
+                mock.patch.object(self.tark, 'time', clock, create=True),
+                mock.patch.object(self.tark, '_SAFETY_PARALLEL', 2),
+                mock.patch.object(self.tark, '_safety_screen_one', side_effect=screen_one),
+                mock.patch.object(self.sc, 'lookup', return_value=False),
+                self._chain(fallback, first),
+            ):
+                code, output, _ = self._screen(body='Synthetic body.\n' * 3000)
+                self.assertTrue(peer_done.wait(2))
+                self.assertTrue(all_done.wait(2))
+            self.assertEqual((code, output), (65, ''))
+            self.assertGreaterEqual(calls[0], 2)
+            fallback.assert_not_called()
+
+    def test_budget_bounds_real_codex_lock_contention_between_parts(self):
+        release = threading.Event()
+        entered = threading.Event()
+        finished = threading.Event()
+        arrivals = threading.Barrier(2, timeout=2)
+        child_calls = []
+
+        def first(prompt, payload, timeout):
+            arrivals.wait()
+            return None, 'claude-timeout'
+
+        def child(*args, **kwargs):
+            child_calls.append(True)
+            self.assertTrue(self.tark._SAFETY_CODEX_LOCK.locked())
+            entered.set()
+            try:
+                release.wait(2)
+                return _proc(stdout='SAFE')
+            finally:
+                finished.set()
+
+        with (
+            mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.15),
+            mock.patch.object(self.tark, '_SAFETY_PARALLEL', 2),
+            mock.patch.object(self.sc, 'lookup', return_value=False),
+            mock.patch.object(self.tark, '_codex_auth_only_home') as home,
+            mock.patch.object(self.tark, '_safety_child_run', side_effect=child),
+            self._chain(self.tark._provider_codex, first),
+        ):
+            home.return_value.__enter__.return_value = {}
+            started = time.monotonic()
+            try:
+                code, output, _ = self._screen(body='Synthetic body.\n' * 3000)
+                elapsed = time.monotonic() - started
+                self.assertTrue(entered.is_set())
+                self.assertEqual((code, output), (75, ''))
+                self.assertLess(elapsed, 0.6)
+                self.assertEqual(len(child_calls), 1)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(2))
+                # Drain the real lock before restoring any provider patches.
+                self.assertTrue(self.tark._SAFETY_CODEX_LOCK.acquire(timeout=2))
+                self.tark._SAFETY_CODEX_LOCK.release()
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX groups/flock')
+    def test_cache_flock_wait_cannot_hold_the_budget(self):
+        import fcntl
+        path = self.sc._cache_path()
+        path.write_text('{}')
+        with path.open('a+') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            unlock = threading.Timer(0.8, fcntl.flock, args=(held, fcntl.LOCK_UN))
+            unlock.daemon = True
+            unlock.start()
+            with (
+                mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.1),
+                self._chain(self._never('codex'), self._never('claude')),
+            ):
+                started = time.monotonic()
+                try:
+                    code, output, _ = self._screen(body='Synthetic cache wait')
+                    elapsed = time.monotonic() - started
+                finally:
+                    unlock.cancel()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+            self.assertEqual((code, output), (75, ''))
+            self.assertLess(elapsed, 0.5)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX groups/flock')
+    def test_cache_write_wait_cannot_hold_the_budget(self):
+        import fcntl
+        path = self.sc._cache_path()
+        path.write_text('{}')
+        written = threading.Event()
+        record_safe = self.sc.record_safe
+
+        def write(*args):
+            try:
+                return record_safe(*args)
+            finally:
+                written.set()
+
+        with path.open('a+') as held:
+            unlock = threading.Timer(0.8, fcntl.flock, args=(held, fcntl.LOCK_UN))
+            unlock.daemon = True
+            def safe(prompt, payload, timeout):
+                fcntl.flock(held, fcntl.LOCK_EX)
+                unlock.start()
+                return 'SAFE', 'claude-ok'
+            with (
+                mock.patch.object(self.tark, '_SAFETY_TOTAL_BUDGET', 0.1),
+                mock.patch.object(self.sc, 'record_safe', side_effect=write),
+                self._chain(self._never('codex'), safe),
+            ):
+                started = time.monotonic()
+                try:
+                    code, output, _ = self._screen(body='Synthetic cache write')
+                    elapsed = time.monotonic() - started
+                finally:
+                    unlock.cancel()
+                    fcntl.flock(held, fcntl.LOCK_UN)
+                    # The budget bounds the call, not the blocked cache writer.
+                    # Drain it before teardown can remove its cache directory.
+                    if unlock.ident is not None:
+                        unlock.join()
+                    self.assertTrue(written.wait(2))
+            self.assertEqual((code, output), (75, ''))
+            self.assertLess(elapsed, 0.5)
+
+    def test_stuck_worker_does_not_hold_interpreter_exit(self):
+        source = """
+import os, threading
+import tark_cli as t
+os.environ['TARK_SAFETY_CHECK'] = '1'
+t._sc = None
+t._SAFETY_TOTAL_BUDGET = 0.1
+t._SAFETY_PARALLEL = 2
+def stuck(*args):
+    threading.Event().wait()
+t._SAFETY_PROVIDERS = [('stub', stuck)]
+t._safety_check_or_die('wiki', 'Sample', 'Synthetic body.\\n' * 3000, False)
+"""
+        started = time.monotonic()
+        child = subprocess.run([sys.executable, '-c', source], cwd=_AUTOMATION_DIR,
+                               capture_output=True, timeout=3, check=False)
+        self.assertEqual(child.returncode, 75)
+        self.assertEqual(child.stdout, b'')
+        self.assertLess(time.monotonic() - started, 2)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX groups/flock')
+    def test_cancellation_signals_only_registered_private_groups(self):
+        stop = self.tark._SafetyStop()
+        stop.deadline = time.monotonic() + 1
+        ready, launching, release = (threading.Event() for _ in range(3))
+        completed = {pid: threading.Event() for pid in (654321, 654322, 654323)}
+        errors = []
+        def popen(argv, **kwargs):
+            pid = argv[0]
+            child = mock.Mock(pid=pid, returncode=0 if pid == 654322 else None,
+                              stdout=None, stderr=None, stdout_thread=None, stderr_thread=None)
+            if pid == 654323:
+                launching.set()
+                release.wait(2)
+            def communicate(**kwargs):
+                if pid == 654322:
+                    return 'SAFE', ''
+                ready.set()
+                time.sleep(0.005)
+                raise subprocess.TimeoutExpired('stub', 0.01)
+            child.communicate.side_effect = communicate
+            return child
+        def owner(pid):
+            self.tark._SAFETY_LOCAL.stop = stop
+            try:
+                self.tark._safety_child_run([pid], timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            except BaseException as exc:  # noqa: BLE001 - relay owner failures
+                errors.append(type(exc).__name__)
+            finally:
+                completed[pid].set()
+        threads = []
+        def launch(pid):
+            thread = threading.Thread(target=owner, args=(pid,), daemon=True)
+            threads.append(thread)
+            thread.start()
+        with (
+            mock.patch.object(subprocess, 'Popen', side_effect=popen) as spawn,
+            mock.patch.object(self.tark.os, 'killpg') as kill,
+        ):
+            launch(654321)
+            self.assertTrue(ready.wait(2))
+            launch(654322)
+            self.assertTrue(completed[654322].wait(2))
+            launch(654323)
+            self.assertTrue(launching.wait(2))
+            try:
+                stop.set()
+                self.assertTrue(completed[654321].wait(2))
+                kill.assert_called_once_with(654321, self.tark.signal.SIGKILL)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(2)
+            self.assertTrue(completed[654323].is_set())
+            self.assertEqual(kill.call_args, mock.call(654323, self.tark.signal.SIGKILL))
+            self.assertEqual(kill.call_count, 2)
+            self.assertEqual(errors, [])
+            self.tark._SAFETY_LOCAL.stop = stop
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    self.tark._safety_child_run(['stub'], timeout=1)
+            finally:
+                del self.tark._SAFETY_LOCAL.stop
+            self.assertEqual(spawn.call_count, 3)
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX groups/flock')
+    def test_timeout_ends_provider_descendant(self):
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root) / 'descendant-finished'
+            descendant = (
+                'import pathlib, time; time.sleep(0.7); '
+                f'pathlib.Path({str(marker)!r}).write_text("finished")'
+            )
+            parent = (
+                'import subprocess, sys, time; '
+                f'subprocess.Popen([sys.executable, "-c", {descendant!r}]); '
+                'time.sleep(2)'
+            )
+            started = time.monotonic()
+            proc, tag = self.tark._run_safety_child(
+                'stub', lambda cwd: [sys.executable, '-c', parent], 0.2, None)
+            self.assertIsNone(proc)
+            self.assertEqual(tag, 'stub-timeout')
+            self.assertLess(time.monotonic() - started, 0.6)
+            threading.Event().wait(0.8)
+            self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX groups/flock')
+    def test_timeout_kills_private_group_before_codex_lock_release(self):
+        child = mock.MagicMock()
+        child.pid = 654321
+        child.returncode = None
+        child.communicate.side_effect = subprocess.TimeoutExpired('stub', 0.1)
+        killed = []
+        def killpg(group, sig):
+            self.assertEqual(group, child.pid)
+            self.assertEqual(sig, self.tark.signal.SIGKILL)
+            self.assertTrue(self.tark._SAFETY_CODEX_LOCK.locked())
+            killed.append(group)
+        def wait(**kwargs):
+            self.assertEqual(killed, [child.pid])
+            self.assertTrue(self.tark._SAFETY_CODEX_LOCK.locked())
+        child.wait.side_effect = wait
+        with (
+            mock.patch.object(self.tark, '_codex_auth_only_home') as home,
+            mock.patch.object(subprocess, 'Popen') as popen,
+            mock.patch.object(self.tark.os, 'killpg', side_effect=killpg) as kill,
+        ):
+            home.return_value.__enter__.return_value = {}
+            popen.return_value = child
+            result = self.tark._provider_codex('prompt', 'payload', 0.1)
+        self.assertEqual(result, (None, 'codex-timeout'))
+        self.assertIs(popen.call_args.kwargs['start_new_session'], True)
+        kill.assert_called_once_with(child.pid, self.tark.signal.SIGKILL)
+        child.wait.assert_called_once()
+        self.assertFalse(self.tark._SAFETY_CODEX_LOCK.locked())
 
     def test_f3_parallel_codex_calls_never_overlap(self):
         live_now, peak, lock = [0], [0], threading.Lock()
@@ -1111,7 +2478,7 @@ class CodexSerializedTests(_ScreenBase):
         with tempfile.TemporaryDirectory() as root:
             os.environ['CODEX_HOME'] = root
             Path(root, 'auth.json').write_text('{"tokens": "live"}')
-            with mock.patch('subprocess.run', side_effect=fake_run):
+            with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
                 threads = [threading.Thread(target=lambda: results.append(
                     self.tark._provider_codex('P', 'B', 30))) for _ in range(4)]
                 for t in threads:
@@ -1137,7 +2504,7 @@ class CodexSerializedTests(_ScreenBase):
             live = Path(root)
             (live / 'auth.json').write_text('{"tokens": "rot0"}')
             os.environ['CODEX_HOME'] = root
-            with mock.patch('subprocess.run', side_effect=fake_run):
+            with mock.patch.object(self.tark, '_safety_child_run', side_effect=fake_run):
                 threads = [threading.Thread(target=self.tark._provider_codex,
                                             args=('P', 'B', 30)) for _ in range(4)]
                 for t in threads:
