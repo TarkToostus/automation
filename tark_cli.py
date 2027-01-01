@@ -10,7 +10,7 @@ INVARIANT - every customer-facing PAT endpoint must have a CLI command.
     that do not have a named command yet.
 
 Usage (examples assume `tark_cli` is on your PATH, e.g. a symlink to tark_cli.py):
-    tark_cli tasks [--project=X] [--status=X]   # List tasks
+    tark_cli tasks [--project=X] [--status=X] [--search=X]   # List tasks
     tark_cli task <id>                          # Task detail
     tark_cli create <project> <subject>         # Create task
     tark_cli projects                           # List PM projects
@@ -113,10 +113,12 @@ import contextlib
 import contextvars
 import getpass
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -146,6 +148,11 @@ DEFAULT_URL = ''  # no baked-in deployment URL; set via `config set url` or TARK
 # full list at 2000 tasks — well above any single board, and a hard stop so a
 # runaway `next` chain can never loop forever.
 TASKS_MAX_PAGES = 40
+# Task search requests take 17-55s each: give search a 120s timeout (other
+# commands keep 15s) and cap at 3 pages (150 matches), warning on stderr when cut.
+DEFAULT_REQUEST_TIMEOUT = 15
+TASKS_SEARCH_TIMEOUT = 120
+TASKS_SEARCH_MAX_PAGES = 3
 
 
 def _load_config() -> dict:
@@ -316,6 +323,11 @@ def _sanitize_inline(text: str) -> str:
     return _CONTROL_CHARS_RE.sub('', text or '')
 
 
+def _one_line(text: str) -> str:
+    """Collapse newlines/whitespace and strip control bytes for single-line errors."""
+    return _sanitize_inline(' '.join((text or '').split()))
+
+
 class _CredentialRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Keep credentials on their host/port, allowing only an HTTP TLS upgrade."""
 
@@ -360,7 +372,8 @@ class _SoftHTTPError(Exception):
 
 def _request(method: str, path: str, body: dict | None = None, params: dict | None = None,
              soft_errors: tuple = (), bearer: str | None = None,
-             base_url: str | None = None, expected_status: int | None = None) -> dict | list:
+             base_url: str | None = None, expected_status: int | None = None,
+             timeout: float = DEFAULT_REQUEST_TIMEOUT) -> dict | list:
     """PAT-authenticated request. `bearer` substitutes a web-login JWT for the PAT
     (`aeg` seat login or an explicit replacement PAT). `base_url` freezes the
     destination during attended rotation; `expected_status` constrains its check."""
@@ -382,7 +395,7 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
-        with _credential_urlopen(req, timeout=15) as resp:
+        with _credential_urlopen(req, timeout=timeout) as resp:
             if expected_status is not None and resp.status != expected_status:
                 _err(f'Unexpected HTTP status: {resp.status}.')
             raw = resp.read().decode()
@@ -390,7 +403,7 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
     except urllib.error.HTTPError as e:
         body_text = ''
         try:
-            body_text = e.read().decode()
+            body_text = e.read().decode('utf-8', errors='replace')
         except Exception:
             pass
         if e.code in soft_errors:
@@ -463,8 +476,8 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
             except (json.JSONDecodeError, ValueError):
                 payload = None
             if isinstance(payload, dict) and (payload.get('detail') or payload.get('missing_section')):
-                detail = payload.get('detail') or ''
-                missing = payload.get('missing_section')
+                detail = _one_line(str(payload.get('detail') or ''))
+                missing = _one_line(str(payload.get('missing_section') or ''))
                 msg = f'HTTP {e.code}: {detail}'.strip().rstrip(':')
                 if missing:
                     msg += f'  [missing_section="{missing}"]'
@@ -472,12 +485,21 @@ def _request(method: str, path: str, body: dict | None = None, params: dict | No
                 # "Validation error" detail; without them the caller cannot tell
                 # WHICH field was refused (e.g. an activity's lead id).
                 if payload.get('errors'):
-                    msg += f'  {_sanitize_inline(json.dumps(payload["errors"], ensure_ascii=True))[:500]}'
+                    msg += f'  {_one_line(json.dumps(payload["errors"], ensure_ascii=True))[:500]}'
                 _err(msg)
             else:
-                _err(f'HTTP {e.code}: {body_text[:500]}')
+                _err(f'HTTP {e.code}: {_one_line(body_text)[:500]}')
+    except TimeoutError:
+        _err(f'Request timed out after {timeout}s ({method} {path}).')
     except urllib.error.URLError as e:
-        _err(f'Connection failed: {e.reason}')
+        if isinstance(e.reason, TimeoutError):
+            _err(f'Request timed out after {timeout}s ({method} {path}).')
+        _err(f'Connection failed: {_one_line(str(e.reason))}')
+    except (http.client.HTTPException, OSError) as e:
+        detail = _one_line(str(e)) or type(e).__name__
+        _err(f'Connection interrupted ({method} {path}): {detail}')
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        _err(f'Invalid JSON response from server ({method} {path}).')
 
 
 def _get(path: str, **params) -> dict | list:
@@ -558,7 +580,7 @@ def _jwt_request(method: str, path: str, access: str, body: dict | None = None,
     except urllib.error.HTTPError as e:
         body_text = ''
         try:
-            body_text = e.read().decode()
+            body_text = e.read().decode('utf-8', errors='replace')
         except Exception:
             pass
         if e.code == 401:
@@ -1517,13 +1539,31 @@ def _month_start() -> str:
 # Commands: Tasks
 # ---------------------------------------------------------------------------
 
+def _tasks_page_rows(data, page: int) -> tuple[list, bool, int | None]:
+    if isinstance(data, list):
+        if page == 1:
+            return data, False, None
+        _err(f'Unexpected tasks API response on page {page}: bare list after paginated page 1.')
+    if not isinstance(data, dict) or not isinstance(data.get('results'), list):
+        _err(f'Unexpected tasks API response on page {page}: missing or invalid "results" list.')
+    raw_count = data.get('count')
+    count = raw_count if type(raw_count) is int and raw_count >= 0 else None
+    return data['results'], bool(data.get('next')), count
+
+
 def cmd_tasks(args):
     """List tasks."""
+    raw_search = getattr(args, 'search', None)
+    if raw_search is not None and not raw_search.strip():
+        _err('--search cannot be blank. Pass search words or omit --search.')
+    search = raw_search.strip() if raw_search is not None else ''
+
     params = {'ordering': '-updated_at', 'limit': '50'}
 
-    user_id = _get_user_id()
-    if user_id and not args.all:
-        params['assignee'] = str(user_id)
+    if not args.all and not search:
+        user_id = _get_user_id()
+        if user_id:
+            params['assignee'] = str(user_id)
 
     if args.project:
         # Task -> BoardCard -> Board -> Project (task has no direct project FK).
@@ -1542,6 +1582,21 @@ def cmd_tasks(args):
     if args.status:
         params['board_card__column__name'] = args.status
 
+    def _fetch_page(query: dict, page: int):
+        if search:
+            return _request('GET', '/api/v1/pat/pm/tasks/', params={**query, 'page': str(page)},
+                            timeout=TASKS_SEARCH_TIMEOUT)
+        return _get('/api/v1/pat/pm/tasks/', page=str(page), **query)
+
+    if search:
+        # Reject servers that silently ignore `?search=` (DRF drops unknown params).
+        probe_rows, _, _ = _tasks_page_rows(
+            _fetch_page({**params, 'search': f'tarksearchprobe{secrets.token_hex(12)}'}, 1), 1,
+        )
+        if probe_rows:
+            _err('Server ignored --search (returned tasks for a random query). This server does not support task search.')
+        params['search'] = search
+
     # Paginate. The server caps a page at 50 rows regardless of `limit`/`page_size`,
     # so a single call silently truncates any column past 50. A caller that ranks
     # the list CLIENT-side (e.g. priority + created_at FIFO) would lose exactly the
@@ -1554,23 +1609,49 @@ def cmd_tasks(args):
     # the page boundary and appear twice or be skipped once. Not fixable client-
     # side; would need server-side cursor pagination or a stable tiebreaker (id).
     # Accepted for now: a caller that re-polls sees a skipped row on the next call.
-    results = []
-    for page in range(1, TASKS_MAX_PAGES + 1):
-        data = _get('/api/v1/pat/pm/tasks/', page=str(page), **params)
-        if not isinstance(data, dict):
-            results = data
-            break
-        results.extend(data.get('results', []))
-        if not data.get('next'):
+    max_pages = TASKS_SEARCH_MAX_PAGES if search else TASKS_MAX_PAGES
+    results, page_counts, last_count, truncated = [], [], None, False
+    for page in range(1, max_pages + 1):
+        page_rows, has_next, count = _tasks_page_rows(_fetch_page(params, page), page)
+        results.extend(page_rows)
+        if count is not None:
+            if not page_counts or page_counts[-1] != count:
+                page_counts.append(count)
+            last_count = count
+        if not has_next:
             break
     else:
-        _warn(f'task list truncated at {TASKS_MAX_PAGES} pages ({len(results)} rows)')
+        truncated = True
+
+    header = f'TASKS ({len(results)})'
+    if truncated:
+        total = last_count if last_count is not None and last_count > len(results) else None
+        if search:
+            matched = f'{total} matched' if total is not None else f'more than {len(results)} matched'
+            _warn(f'{matched}, showing {len(results)} (capped at {TASKS_SEARCH_MAX_PAGES} pages) - '
+                  'narrow with a quoted phrase (--search \'"exact phrase"\') or --project/--board/--status')
+        else:
+            _warn(f'task list truncated at {TASKS_MAX_PAGES} pages ({len(results)} rows) - '
+                  'narrow with --search "<words>" or add --project/--board/--status')
+        header = (f'TASKS ({len(results)} of {total})' if total is not None
+                  else f'TASKS ({len(results)} of more than {len(results)})')
+    elif search:
+        seen_ids = {t['id'] for t in results if isinstance(t, dict) and isinstance(t.get('id'), (int, str))}
+        received = len(seen_ids) if (seen_ids or not results) else len(results)
+        if len(page_counts) > 1:
+            _warn(f'search results may be incomplete (count changed across pages: '
+                  f'{" -> ".join(map(str, page_counts))}; got {received} distinct tasks)')
+            header = f'TASKS ({len(results)}, incomplete)'
+        elif last_count is not None and received < last_count:
+            _warn(f'search results may be incomplete (server reported {last_count} matches, '
+                  f'got {received} distinct tasks)')
+            header = f'TASKS ({len(results)}, incomplete)'
 
     if args.json:
         _json_out(results)
         return
 
-    print(f'\n  TASKS ({len(results)})\n')
+    print(f'\n  {header}\n')
     rows = []
     for t in results:
         rows.append([
@@ -5902,6 +5983,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--board', '-b', help='Filter by board ID (a project can hold several boards)')
     p.add_argument('--status', '-s', help='Filter by column name (e.g. "In Progress")')
     p.add_argument('--all', '-a', action='store_true', help='Show all tasks (not just mine)')
+    p.add_argument(
+        '--search',
+        help='Search subject and wiki across all assignees (takes 20-60s; quote phrases like \'"two words"\')',
+    )
 
     # task <id>
     p = sub.add_parser('task', help='Task detail')
