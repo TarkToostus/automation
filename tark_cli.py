@@ -120,10 +120,12 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -943,7 +945,7 @@ def _classify_failure(name: str, proc) -> tuple[str | None, str]:
         tag = next((f'{name}-{cls}' for cls, needles in _SAFETY_FAILURE_CLASSES
                     if any(n in text for n in needles)),
                    f'{name}-exit{proc.returncode}')
-    if os.environ.get('SAFETY_CHECK_DEBUG') == '1':
+    if os.environ.get('SAFETY_CHECK_DEBUG') == '1' and not _agent_session():
         print(f'[safety] debug {tag} rc={proc.returncode} '
               f'stdout-tail={stdout[-_SAFETY_DEBUG_TAIL:]!r} '
               f'stderr-tail={(proc.stderr or "")[-_SAFETY_DEBUG_TAIL:]!r}',
@@ -951,26 +953,151 @@ def _classify_failure(name: str, proc) -> tuple[str | None, str]:
     return None, tag
 
 
-def _run_safety_child(name: str, build_cmd: Callable[[str], list[str]], timeout: int,
+_SAFETY_LOCAL = threading.local()
+
+
+class _SafetyStop(threading.Event):
+    """Shared cancellation; only a child's launching worker may stop or reap it."""
+
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.launches = {}
+        self.refusals = []
+        self.finished = False
+        self.workers = []
+        self.interrupted = False
+        self.deadline = float('inf')
+        self.cleanup_deadline = float('inf')
+
+    def is_set(self):
+        return self.interrupted or super().is_set()
+
+    def refuse(self, part, verdict, tried):
+        with self.lock:
+            if not self.finished:
+                self.refusals.append((part, verdict, tried[:]))
+                self.set()
+
+    def finish(self):
+        with self.lock:
+            if not self.finished:
+                self.cleanup_deadline = time.monotonic() + 0.5
+            self.finished = True
+            self.set()
+            launches = list(self.launches.items())
+            refusals = self.refusals[:]
+        # An admitted launch remains owned even if Popen outlives the deadline.
+        # Never hold the cancellation lock while launching or waiting for it.
+        for ready, until in launches:
+            ready.wait(max(0, min(until, self.cleanup_deadline) - time.monotonic()))
+        return refusals
+
+    def worker(self, run):
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        with self.lock:
+            self.workers.append(thread)
+
+    def drain(self, deadline):
+        for thread in self.workers[:]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(remaining)
+
+    def run_child(self, argv, timeout, kwargs):
+        until = min(time.monotonic() + timeout, self.deadline)
+        ready = threading.Event()
+        with self.lock:
+            if self.is_set() or self.finished or time.monotonic() >= until:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            self.launches[ready] = until
+        try:
+            child = subprocess.Popen(argv, start_new_session=(os.name == 'posix'), **kwargs)
+        finally:
+            with self.lock:
+                self.launches.pop(ready, None)
+                ready.set()
+        try:
+            while True:
+                remaining = until - time.monotonic()
+                if self.is_set() or remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    stdout, stderr = child.communicate(timeout=min(remaining, 0.02))
+                except subprocess.TimeoutExpired:
+                    continue
+                if time.monotonic() >= until:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+        except BaseException:
+            # communicate may have reaped before a decoding error. No other
+            # thread ever signals this child, including in that exception gap.
+            if child.returncode is None:
+                try:
+                    if os.name == 'posix':
+                        os.killpg(child.pid, signal.SIGKILL)
+                    else:
+                        child.kill()
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        child.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    child.wait(timeout=0.2)
+            raise
+        finally:
+            # Windows communicate readers can outlive a reaped wrapper when a
+            # descendant inherits its pipes. Closing their streams can deadlock.
+            for name in ('stdout', 'stderr'):
+                reader = getattr(child, name + '_thread', None)
+                if reader is not None and reader.is_alive():
+                    continue
+                stream = getattr(child, name, None)
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+
+
+def _safety_child_run(argv, *, timeout, input=None, **kwargs):
+    """Deliver complete stdin through a private file outside the child's cwd."""
+    stop = getattr(_SAFETY_LOCAL, 'stop', None)
+    if not isinstance(stop, _SafetyStop):
+        stop = _SafetyStop()
+    if input is None:
+        return stop.run_child(argv, timeout, kwargs)
+    text = kwargs.get('text') or kwargs.get('universal_newlines')
+    options = ({'mode': 'w+', 'encoding': kwargs.get('encoding'),
+                'errors': kwargs.get('errors')} if text else {'mode': 'w+b'})
+    # TemporaryFile is user-private, unnamed on POSIX and delete-on-close on
+    # Windows. It is never placed inside the isolated provider directory.
+    with tempfile.TemporaryFile(**options) as source:
+        source.write(input)
+        source.seek(0)
+        return stop.run_child(argv, timeout, {**kwargs, 'stdin': source})
+
+
+def _run_safety_child(name: str, build_cmd: Callable[[str], list[str]], timeout: float,
                       stdin_text: str | None, env_overrides: dict[str, str] | None = None):
     """Spawn one provider child in its OWN empty temp cwd; return (proc, None) or
     (None, failure_tag). The dir is never shared and is removed after the call, so
     no repo-local config (AGENTS.md, .codex/, .claude/) is in the child's reach.
     env_overrides replace keys of _safety_subprocess_env() (codex's isolated homes)."""
-    with tempfile.TemporaryDirectory(prefix='tark-safety-') as cwd:
+    with tempfile.TemporaryDirectory(prefix='tark-safety-', ignore_cleanup_errors=True) as cwd:
         if stdin_text is None:
             io_kwargs: dict = {'stdin': subprocess.DEVNULL}
         else:
             io_kwargs = {'input': stdin_text}
         try:
-            proc = subprocess.run(build_cmd(cwd), capture_output=True, text=True,
-                                  timeout=timeout,
-                                  env={**_safety_subprocess_env(), **(env_overrides or {})},
-                                  cwd=cwd, **io_kwargs)
+            proc = _safety_child_run(
+                build_cmd(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding='utf-8', timeout=timeout,
+                env={**_safety_subprocess_env(), **(env_overrides or {})},
+                cwd=cwd, **io_kwargs)
         except FileNotFoundError:
             return None, f'{name}-missing'
         except subprocess.TimeoutExpired:
-            # subprocess.run SIGKILLs + reaps the child before re-raising.
+            # The private process group is killed and reaped before releasing auth.
             return None, f'{name}-timeout'
         except OSError as exc:
             # E2BIG and friends: a spawn failure advances the chain instead of
@@ -988,7 +1115,7 @@ _SAFETY_CODEX_DISABLED = ('hooks', 'plugins', 'apps', 'shell_tool', 'browser_use
                           'computer_use')
 
 
-def _provider_gemini(prompt: str, payload: str, timeout: int) -> tuple[str | None, str]:
+def _provider_gemini(prompt: str, payload: str, timeout: float) -> tuple[str | None, str]:
     # OPT-IN, last in the chain: runs only with GEMINI_BIN set. agy has no
     # persistence switch - every call stores a resumable conversation - so it can
     # not be a default screen. GEMINI_BIN=gemini selects the enterprise gemini-cli.
@@ -1092,21 +1219,26 @@ def _codex_auth_only_home():
     resolves. The dirs live OUTSIDE the child's cwd, so -C stays empty."""
     live_dir = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     live_auth = (live_dir / 'auth.json').resolve()
-    with tempfile.TemporaryDirectory(prefix='tark-safety-home-') as root:
+    with tempfile.TemporaryDirectory(prefix='tark-safety-home-', ignore_cleanup_errors=True) as root:
         home = Path(root) / 'home'
         codex_home = Path(root) / 'codex-home'
         home.mkdir()
         codex_home.mkdir()
         child_auth = codex_home / 'auth.json'
-        if live_auth.is_file():
-            try:
-                child_auth.symlink_to(live_auth)
-            except OSError:  # no symlink privilege (Windows): copy, write back after
-                child_auth.write_bytes(live_auth.read_bytes())
         try:
-            yield {'HOME': str(home), 'CODEX_HOME': str(codex_home)}
+            if live_auth.is_file():
+                try:
+                    child_auth.symlink_to(live_auth)
+                except OSError:  # no symlink privilege (Windows): copy, write back after
+                    child_auth.write_bytes(live_auth.read_bytes())
+            try:
+                yield {'HOME': str(home), 'CODEX_HOME': str(codex_home)}
+            finally:
+                # Only a fully staged login can carry a child's refresh back.
+                _codex_auth_write_back(child_auth, live_auth)
         finally:
-            _codex_auth_write_back(child_auth, live_auth)
+            # Directory removal is best effort; login removal must succeed.
+            child_auth.unlink(missing_ok=True)
 
 
 # One codex child at a time per process. The chunked screen runs up to
@@ -1115,9 +1247,12 @@ def _codex_auth_only_home():
 # token) and race the write-back into the live auth.json. Serialized, each child
 # starts from the login the previous one left behind.
 _SAFETY_CODEX_LOCK = threading.Lock()
+_SAFETY_TOTAL_BUDGET = 75
 
 
-def _provider_codex(prompt: str, payload: str, timeout: int) -> tuple[str | None, str]:
+def _provider_codex(prompt: str, payload: str, timeout: float, *,
+                    deadline: float | None = None,
+                    stop: threading.Event | None = None) -> tuple[str | None, str]:
     # Pinned model (SAFETY_CHECK_CODEX_MODEL overrides). Locked down: read-only
     # sandbox, no session file, no user config (drops config MCP / plugins / hooks),
     # no rules, no tools, auth-only CODEX_HOME + empty HOME (no global AGENTS.md /
@@ -1134,14 +1269,27 @@ def _provider_codex(prompt: str, payload: str, timeout: int) -> tuple[str | None
             cmd += ['--disable', feature]
         return cmd + ['-c', 'mcp_servers={}', prompt]
 
-    with _SAFETY_CODEX_LOCK, _codex_auth_only_home() as homes:
-        proc, tag = _run_safety_child('codex', build, timeout, payload, homes)
+    if deadline is None:
+        deadline = time.monotonic() + timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or (stop is not None and stop.is_set()):
+        return None, 'codex-budget'
+    if not _SAFETY_CODEX_LOCK.acquire(timeout=remaining):
+        return None, 'codex-budget'
+    try:
+        with _codex_auth_only_home() as homes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (stop is not None and stop.is_set()):
+                return None, 'codex-budget'
+            proc, tag = _run_safety_child('codex', build, min(timeout, remaining), payload, homes)
+    finally:
+        _SAFETY_CODEX_LOCK.release()
     if proc is None:
         return None, tag
     return _classify_failure('codex', proc)
 
 
-def _provider_claude(prompt: str, payload: str, timeout: int) -> tuple[str | None, str]:
+def _provider_claude(prompt: str, payload: str, timeout: float) -> tuple[str | None, str]:
     # The caller's CC subscription (CLAUDE_CONFIG_DIR / keychain), NOT the metered
     # API: `--bare` is omitted because it forces ANTHROPIC_API_KEY auth.
     # Locked down: --safe-mode (no CLAUDE.md / skills / plugins / hooks / MCP), no
@@ -1164,7 +1312,7 @@ def _provider_claude(prompt: str, payload: str, timeout: int) -> tuple[str | Non
 # gemini/agy second but still opt-in only (GEMINI_BIN: agy persists every call as
 # a resumable conversation), codex last. Override at runtime via
 # SAFETY_CHECK_SKIP="claude,codex" (comma-list).
-_SAFETY_PROVIDERS: list[tuple[str, Callable[[str, str, int], tuple[str | None, str]]]] = [
+_SAFETY_PROVIDERS: list[tuple[str, Callable[[str, str, float], tuple[str | None, str]]]] = [
     ('claude', _provider_claude),
     ('gemini', _provider_gemini),
     ('codex', _provider_codex),
@@ -1176,8 +1324,11 @@ _EXIT_SAFETY_FLAGGED = 65      # EX_DATAERR: a provider judged the content UNSAF
 _EXIT_SAFETY_CRASHED = 70      # EX_SOFTWARE: the screen itself raised
 _EXIT_SAFETY_UNAVAILABLE = 75  # EX_TEMPFAIL: no provider gave a verdict
 
-def _safety_hint() -> str:
+def _safety_hint(own_board: bool = False) -> str:
     if _agent_session():
+        if own_board:
+            return ('Do not bypass the screen; look for the text on disk through past chats. '
+                    'Carry on with other work. Do not ask a person to unlock it.')
         return 'Do not bypass the screen; ask a human to inspect the card.'
     return 'Re-run with --no-safety to bypass.'
 
@@ -1241,10 +1392,13 @@ def _safety_label(title: str, i: int, n: int) -> str:
 
 
 def _safety_screen_one(mode: str, prompt: str, payload: str, skip: set[str],
-                       cache_hash: str, part: str) -> tuple[str | None, list[str]]:
+                       cache_hash: str, part: str,
+                       deadline: float, stop=None) -> tuple[str | None, list[str]]:
     """Run the provider chain on ONE payload; return (verdict or None, tried)."""
     tried: list[str] = []
     for name, fn in _SAFETY_PROVIDERS:
+        if stop is not None and stop.is_set():
+            return None, tried + ['screen-stopped']
         # Skip wins over off: an explicit skip is reported as such.
         if name in skip:
             tried.append(f'{name}-skip')
@@ -1253,18 +1407,93 @@ def _safety_screen_one(mode: str, prompt: str, payload: str, skip: set[str],
         if off:
             tried.append(off)
             continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, tried + [f'{name}-budget']
         print(f'[safety] try provider={name} mode={mode} hash={cache_hash}{part}',
               file=sys.stderr)
-        v, tag = fn(prompt, payload, 30)
+        if stop is not None and stop.is_set():
+            return None, tried + ['screen-stopped']
+        if fn is _provider_codex:
+            v, tag = fn(prompt, payload, min(30, remaining), deadline=deadline, stop=stop)
+        else:
+            v, tag = fn(prompt, payload, min(30, remaining))
         line = (v or '').strip()
+        if time.monotonic() >= deadline and not line.upper().startswith('UNSAFE:'):
+            return None, tried + [f'{name}-budget']
         if line.upper() == 'SAFE' or line.upper().startswith('UNSAFE:'):
             tried.append(tag)
+            if line.upper().startswith('UNSAFE:') and stop is not None:
+                stop.refuse(part, line, tried)
             return line, tried
         tried.append(tag if not line else f'{name}-noverdict')
     return None, tried
 
 
+def _safety_call(call, deadline, stop, *, finishing=False):
+    """A stuck operation never owns a non-daemon thread or an unbounded wait."""
+    if time.monotonic() >= deadline or stop.interrupted or (stop.is_set() and not finishing):
+        return None
+    result = concurrent.futures.Future()
+
+    def run():
+        _SAFETY_LOCAL.stop = stop
+        try:
+            result.set_result(call())
+        except BaseException as exc:  # noqa: BLE001 - relay worker failures to the caller
+            result.set_exception(exc)
+
+    stop.worker(run)
+    while not result.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.interrupted or (stop.is_set() and not finishing):
+            return None
+        concurrent.futures.wait([result], timeout=min(remaining, 0.02))
+    return result.result()
+
+
+def _safety_cache_call(method, args, deadline, stop, *, finishing=False):
+    return _safety_call(lambda: getattr(_sc, method)(*args), deadline, stop,
+                        finishing=finishing)
+
+
 def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[str]]:
+    """Bound the entire call, including cancellation and worker cleanup."""
+    total_deadline = time.monotonic() + _SAFETY_TOTAL_BUDGET
+    cleanup = min(0.5, _SAFETY_TOTAL_BUDGET / 5)
+    deadline = total_deadline - cleanup
+    stop = _SafetyStop()
+    stop.deadline = deadline
+    received = []
+    handlers = {}
+
+    def interrupt(signum, frame):
+        # Do not raise or acquire a lock here: repeated signals must not
+        # interrupt launch/collection or cleanup of another child.
+        if not received:
+            received.append(signum)
+        stop.interrupted = True
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM, *([signal.SIGHUP] if hasattr(signal, 'SIGHUP') else [])):
+                if signal.getsignal(signum) != signal.SIG_IGN:
+                    handlers[signum] = signal.signal(signum, interrupt)
+        return _safety_screen_active(mode, title, body, deadline, stop)
+    finally:
+        try:
+            stop.finish()
+            stop.drain(min(total_deadline, stop.cleanup_deadline))
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+        if received:
+            if received[0] == signal.SIGINT:
+                raise KeyboardInterrupt
+            raise SystemExit(128 + received[0])
+
+
+def _safety_screen_active(mode: str, title: str, body: str, deadline, stop) -> tuple[str | None, list[str]]:
     """Run the cache + provider chain over the WHOLE text; return (verdict or None,
     tried tags).
 
@@ -1276,8 +1505,14 @@ def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[s
     cache (per chunk and for the whole text). Raises on any internal error (the
     caller turns that into exit 70, never a pass), including a payload that would
     break the per-call cap."""
-    if _sc is not None and _sc.lookup(mode, title, body):
+    refused = stop.refusals
+    if (_sc is not None
+            and _safety_cache_call('lookup', (mode, title, body), deadline, stop)
+            and time.monotonic() < deadline):
         return 'SAFE', []
+    if time.monotonic() >= deadline:
+        stop.set()
+        return None, ['screen-budget']
 
     skip_raw = os.environ.get('SAFETY_CHECK_SKIP') or ''
     # Provider names are lowercase; normalize so SAFETY_CHECK_SKIP=GEMINI works.
@@ -1294,9 +1529,25 @@ def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[s
     payload = f'{title}\n\n{body}'
     if len(payload) <= _SAFETY_PAYLOAD_MAX:
         cache_hash = _sc._key(mode, title, body)[:8] if _sc is not None else 'no-cache'
-        verdict, tried = _safety_screen_one(mode, prompt, payload, skip, cache_hash, '')
+        try:
+            answer = _safety_call(
+                lambda: _safety_screen_one(mode, prompt, payload, skip, cache_hash, '',
+                                           deadline, stop), deadline, stop)
+        except BaseException:  # an already observed refusal outranks a secondary error
+            refusals = stop.finish()
+            if refusals:
+                return refusals[0][1], refusals[0][2]
+            raise
+        refusals = stop.finish()
+        if refusals:
+            return refusals[0][1], refusals[0][2]
+        if answer is None:
+            return None, ['screen-budget']
+        verdict, tried = answer
         if verdict is not None and verdict.upper() == 'SAFE' and _sc is not None:
-            _sc.record_safe(mode, title, body)
+            _safety_cache_call('record_safe', (mode, title, body), deadline, stop, finishing=True)
+        if time.monotonic() >= deadline:
+            return None, tried + ['screen-budget']
         return verdict, tried
 
     # A title too long for the label line is screened as text, not only labelled.
@@ -1312,7 +1563,10 @@ def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[s
     results: dict[int, tuple[str | None, list[str]]] = {}
     pending: list[int] = []
     for i, chunk in enumerate(chunks):
-        if _sc is not None and _sc.lookup(mode, title, chunk):
+        if time.monotonic() >= deadline:
+            stop.set()
+            return None, ['screen-budget']
+        if _sc is not None and _safety_cache_call('lookup', (mode, title, chunk), deadline, stop):
             results[i] = ('SAFE', [])
         else:
             pending.append(i)
@@ -1325,23 +1579,65 @@ def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[s
         if len(part_payload) > _SAFETY_PAYLOAD_MAX:  # never send past the cap
             raise RuntimeError('safety chunk exceeds the provider cap')
         verdict, tried = _safety_screen_one(mode, prompt, part_payload, skip,
-                                            cache_hash, f' part={i + 1}/{n}')
+                                            cache_hash, f' part={i + 1}/{n}', deadline, stop)
         if verdict is not None and verdict.upper() == 'SAFE' and _sc is not None:
-            _sc.record_safe(mode, title, chunk)
+            _safety_cache_call('record_safe', (mode, title, chunk), deadline, stop)
         return verdict, tried
 
-    if pending:
-        workers = max(1, min(_SAFETY_PARALLEL, len(pending)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(screen, i): i for i in pending}
-            for fut in concurrent.futures.as_completed(futures):
-                i = futures[fut]
-                results[i] = fut.result()  # re-raises a provider crash -> exit 70
-                v = results[i][0]
-                if v is not None and v.upper().startswith('UNSAFE:'):
-                    for other in futures:
-                        other.cancel()  # fail closed now; queued chunks are moot
-                    break
+    errors = []
+    futures = {}
+    waiting = iter(pending)
+
+    def launch():
+        i = next(waiting, None)
+        if i is None or stop.is_set() or time.monotonic() >= deadline:
+            return
+        future = concurrent.futures.Future()
+        futures[future] = i
+
+        def run():
+            _SAFETY_LOCAL.stop = stop
+            try:
+                future.set_result(screen(i))
+            except BaseException as exc:  # noqa: BLE001 - relay worker failures to the caller
+                future.set_exception(exc)
+
+        # Executor threads are joined at interpreter exit, even with wait=False.
+        try:
+            stop.worker(run)
+        except BaseException as exc:  # noqa: BLE001 - arbitrate recorded refusals first
+            futures.pop(future)
+            errors.append(exc)
+
+    for _ in range(max(1, min(_SAFETY_PARALLEL, len(pending)))):
+        launch()
+    while futures and not refused and not stop.is_set():
+        done, _ = concurrent.futures.wait(
+            futures, timeout=max(0, min(0.02, deadline - time.monotonic())),
+            return_when=concurrent.futures.FIRST_COMPLETED,
+        )
+        for future in done:
+            i = futures.pop(future)
+            try:
+                results[i] = future.result()
+            except BaseException as exc:  # noqa: BLE001 - an observed refusal must win
+                errors.append(exc)
+        if refused or stop.is_set() or time.monotonic() >= deadline:
+            break
+        for _ in done:
+            launch()
+    refusals = stop.finish()
+    if refusals:
+        part, verdict, tags = refusals[0]
+        if part:
+            tags = tags + ['screen-' + part.strip().replace('part=', 'part-').replace('/', '-of-')]
+            number = part.strip().removeprefix('part=')
+            verdict = f'UNSAFE: part {number}: ' + verdict.split(':', 1)[1].strip()
+        return verdict, tags
+    if errors:
+        raise errors[0]
+    for i in pending:
+        results.setdefault(i, (None, ['screen-budget']))
 
     tried: list[str] = []
     for i in sorted(results):
@@ -1357,14 +1653,17 @@ def _safety_screen(mode: str, title: str, body: str) -> tuple[str | None, list[s
         print(f'[safety] screened {judged}/{n} chunks ({cached} cached): '
               f'{n - judged} unjudged', file=sys.stderr)
         return None, tried
-    print(f'[safety] screened {n}/{n} chunks ({cached} cached): SAFE', file=sys.stderr)
     if _sc is not None:
-        _sc.record_safe(mode, title, body)
+        _safety_cache_call('record_safe', (mode, title, body), deadline, stop, finishing=True)
+    if time.monotonic() >= deadline:
+        return None, tried + ['screen-budget']
+    print(f'[safety] screened {n}/{n} chunks ({cached} cached): SAFE', file=sys.stderr)
     return 'SAFE', tried
 
 
 def _safety_check_or_die(mode: str, title: str, body: str, force: bool,
-                         where: str | None = None) -> None:
+                         where: str | None = None,
+                         own_board: Callable[[], bool] | None = None) -> None:
     """Fail-closed LLM screen; returns only when a provider judged the text SAFE
     at rc 0 (or a fresh cached SAFE exists).
 
@@ -1388,6 +1687,9 @@ def _safety_check_or_die(mode: str, title: str, body: str, force: bool,
     try:
         verdict, tried = _safety_screen(mode, title, body)
     except Exception as exc:  # noqa: BLE001 - any crash = no verdict, never a pass
+        if _agent_session():
+            _err(f'Safety screen crashed for {mode}; the content was not judged. {hint}',
+                 _EXIT_SAFETY_CRASHED)
         _err(f'safety screen crashed (tried: screen-error) - {type(exc).__name__} - '
              f'the content was NOT judged. {hint}', _EXIT_SAFETY_CRASHED)
 
@@ -1397,6 +1699,9 @@ def _safety_check_or_die(mode: str, title: str, body: str, force: bool,
             print(f'[safety] FAIL-OPEN: SAFETY_CHECK_FAIL_OPEN=1 let {where} through '
                   f'with NO verdict (tried: {labels})', file=sys.stderr)
             return
+        if _agent_session():
+            _err(f'Safety screen has no answer for {mode}; the content was not judged. {hint}',
+                 _EXIT_SAFETY_UNAVAILABLE)
         _err(f'safety check UNAVAILABLE: all providers failed (tried: {labels}) - '
              f'no verdict was given, the content was NOT judged. {hint}',
              _EXIT_SAFETY_UNAVAILABLE)
@@ -1404,6 +1709,13 @@ def _safety_check_or_die(mode: str, title: str, body: str, force: bool,
     if verdict.upper() == 'SAFE':
         return
     reason = ' '.join(verdict.split(':', 1)[1].split())[:200] or 'no reason given'
+    if _agent_session():
+        part = next((re.fullmatch(r'screen-part-([0-9]+)-of-([0-9]+)', tag)
+                     for tag in tried if tag.startswith('screen-part-')), None)
+        where = mode + (f' (part {part[1]}/{part[2]})' if part else '')
+        reason = 'The safety screen refused this part.'
+    if own_board is not None:
+        hint = _safety_hint(own_board=own_board())
     _err(f'safety check FLAGGED untrusted content: {where}: {reason} {hint}',
          _EXIT_SAFETY_FLAGGED)
 
@@ -1668,9 +1980,46 @@ def cmd_tasks(args):
 
 
 _SECOND_READER_REFUSAL = (
+    'Refused by both readers. Look for the text on disk through past chats first. '
+    'The writing chat or a card owner rewrites this '
+    'section. Carry on with other work. Do not ask a person to unlock it.'
+)
+_SECOND_READER_REFUSAL_DEFAULT = (
     'Refused by both readers. The writing chat or a card owner rewrites this '
     'section. Carry on with other work. Do not ask a person to unlock it.'
 )
+
+
+def _own_board(args, card, *, lookup=False) -> bool:
+    """Resolve refusal wording only for the configured default deployment."""
+    if ((card is None and not lookup) or not _agent_session() or _PROFILE or _URL_OVERRIDE
+            or getattr(args, 'profile', None) is not None
+            or getattr(args, 'url', None) is not None):
+        return False
+    try:
+        config = _load_config()
+        reader = config.get('second_reader')
+        fallback = reader.get('boards', []) if isinstance(reader, dict) else []
+        boards = config.get('own_boards', fallback)
+        if (not isinstance(boards, list) or not boards
+                or not all(isinstance(entry, dict)
+                           and type(entry.get('board_id')) is int
+                           and type(entry.get('project_id')) is int for entry in boards)):
+            return False
+        default = config.get('url') or DEFAULT_URL
+        if not default or _get_url().rstrip('/') != default.rstrip('/'):
+            return False
+        if card is None and lookup:
+            # Metadata is needed only after a refusal, never on a passing read.
+            with (contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO())):
+                try:
+                    card = _get(f'/api/v1/pat/pm/tasks/{args.task_id}/')
+                except (Exception, SystemExit):  # noqa: BLE001 - optional origin lookup
+                    return False
+        return _second_reader_eligible({'boards': boards}, card)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def _second_reader_setting(args) -> dict | None:
@@ -1750,12 +2099,14 @@ def _second_reader_call(setting, card, output, kind, section, wiki_read, op) -> 
 
 
 def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
-                        notice='', render=None) -> None:
+                        notice='', render=None, own_board=False) -> None:
     """Command-only hook. The shared first check and its store stay independent."""
     if not _second_reader_eligible(setting, card):
-        if notice:
+        if notice and not _agent_session():
             sys.stderr.write(notice)
         check()
+        if notice and _agent_session():
+            sys.stderr.write(notice)
         sys.stdout.write(output)
         return
 
@@ -1763,7 +2114,8 @@ def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
         return _second_reader_call(setting, card, output, kind, section, wiki_read, op)
 
     def refuse() -> NoReturn:
-        print(_SECOND_READER_REFUSAL, file=sys.stderr)
+        print(_SECOND_READER_REFUSAL if own_board else _SECOND_READER_REFUSAL_DEFAULT,
+              file=sys.stderr)
         raise SystemExit(_EXIT_SAFETY_FLAGGED)
 
     def require_utf8(*texts):
@@ -1786,7 +2138,7 @@ def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
             binary.write(output.encode('utf-8'))
 
     if setting['mode'] == 'trial':
-        if notice:
+        if notice and not _agent_session():
             sys.stderr.write(notice)
         try:
             check()
@@ -1794,6 +2146,8 @@ def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
             if exc.code == _EXIT_SAFETY_FLAGGED:
                 call('judge')
             raise
+        if notice and _agent_session():
+            sys.stderr.write(notice)
         if render is None:
             sys.stdout.write(output)
         else:
@@ -1825,7 +2179,7 @@ def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
             if verdict != 'not_eligible':
                 _err('Second reading has no answer; try later.', _EXIT_SAFETY_UNAVAILABLE)
         require_utf8(notice, diagnostics_out.getvalue(), diagnostics_err.getvalue())
-        if notice:
+        if notice and not _agent_session():
             sys.stderr.write(notice)
         sys.stdout.write(diagnostics_out.getvalue())
         sys.stderr.write(diagnostics_err.getvalue())
@@ -1843,6 +2197,58 @@ def _second_reader_read(setting, card, output, kind, section, wiki_read, check,
     sys.stdout.write(output)
 
 
+def _task_machine_value(field, value):
+    if type(value) is not str:
+        return False
+    if field in ('updated_at', 'created_at', 'claim_expires_at'):
+        if value == '':
+            return True
+        if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+                            r'(?:\.[0-9]{1,6})?(?:Z|[+-](?:0[0-9]|1[0-9]|2[0-3]):[0-5][0-9])', value):
+            return False
+        try:
+            datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return False
+        return True
+    if field == 'claim_token':
+        return value == '' or re.fullmatch(
+            r'(?:[0-9a-f]{32}|[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-'
+            r'[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', value) is not None
+    return False
+
+
+def _task_screen_text(value) -> str:
+    """Bind names, types and structure to approval, alongside readable strings."""
+    texts = []
+
+    def collect(item, path=()):
+        if type(item) is str:
+            # Surrogates have no UTF-8 form; the output guard still rejects them.
+            plain = item.encode('utf-8', errors='backslashreplace').decode('utf-8')
+            texts.append(json.dumps(path) + ': ' + plain)
+            return ['text', item]
+        if type(item) is dict:
+            result = []
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise TypeError('non-text task field key')
+                collect(key, path + ('key',))
+                if not path and _task_machine_value(key, child):
+                    result.append([key, ['validated-machine-value']])
+                else:
+                    result.append([key, collect(child, path + (key,))])
+            return ['object', result]
+        if type(item) is list:
+            return ['list', [collect(child, path + (i,)) for i, child in enumerate(item)]]
+        if item is not None and type(item) not in (bool, int, float):
+            raise TypeError('unknown task field type')
+        return ['scalar', item]
+
+    canonical = json.dumps(collect(value), sort_keys=True, ensure_ascii=True, allow_nan=False)
+    return 'Task fields v2: ' + canonical + '\nReadable fields:\n' + '\n'.join(texts)
+
+
 def cmd_task(args):
     """Task detail."""
     setting = _second_reader_setting(args)
@@ -1858,14 +2264,59 @@ def cmd_task(args):
             f"{data['project_id']}/board/{data['board']}/tasks/{data['id']}"
         )
 
+    title, body = '', ''
+    if _safety_enabled(getattr(args, 'no_safety', False)):
+        try:
+            if not isinstance(data, dict):
+                raise TypeError('task is not an object')
+            if args.json:
+                body = _task_screen_text(data)
+            else:
+                fields = ('description', 'project_name', 'column_name', 'priority',
+                          'assignee_name', 'stage', 'updated_at', 'claim_holder',
+                          'claim_token', 'claim_expires_at', 'total_hours', 'id')
+                body = _task_screen_text({field: data.get(field) for field in ('name',) + fields})
+            title = 'Task fields v2'
+            if data.get('name') is not None and type(data.get('name')) is not str:
+                raise TypeError('task name is not text')
+        except (TypeError, ValueError, RecursionError):
+            _err('Task text could not be screened.', _EXIT_SAFETY_UNAVAILABLE)
+
+    output = None
+
     def check():
-        _safety_check_or_die(
-            'task',
-            data.get('name', '') if isinstance(data, dict) else '',
-            data.get('description', '') if isinstance(data, dict) else '',
-            getattr(args, 'no_safety', False),
-            where=f'task #{args.id}',
-        )
+        try:
+            if _safety_enabled(getattr(args, 'no_safety', False)):
+                if args.json:
+                    selected = json.dumps(data, ensure_ascii=False)
+                elif output is not None:
+                    selected = output.getvalue()
+                else:
+                    # Probe only for UTF-8 validity; render shown ages after the check.
+                    probe = io.StringIO()
+                    with contextlib.redirect_stdout(probe):
+                        _print_task(args, data)
+                    selected = probe.getvalue()
+                selected.encode('utf-8')
+            invalid_utf8 = False
+        except UnicodeEncodeError:
+            invalid_utf8 = True
+        diagnostics = io.StringIO()
+        try:
+            with (contextlib.redirect_stdout(diagnostics) if invalid_utf8 else contextlib.nullcontext(),
+                  contextlib.redirect_stderr(diagnostics) if invalid_utf8 else contextlib.nullcontext()):
+                _safety_check_or_die(
+                    'task', title, body,
+                    getattr(args, 'no_safety', False),
+                    where=f'task #{args.id}',
+                    own_board=lambda: _own_board(args, card),
+                )
+        except SystemExit:
+            if invalid_utf8:
+                sys.stderr.write(diagnostics.getvalue())
+            raise
+        if invalid_utf8:
+            _err('Second reading has no answer; try later.', _EXIT_SAFETY_UNAVAILABLE)
 
     if not _second_reader_eligible(setting, card):
         check()
@@ -1878,6 +2329,7 @@ def cmd_task(args):
     _second_reader_read(
         setting, card, output.getvalue(), 'task', None, None, check,
         render=lambda: _print_task(args, data),
+        own_board=_own_board(args, card),
     )
 
 
@@ -3008,7 +3460,8 @@ def _wiki_prefix_titles(wiki_text: str, header: str) -> list[str]:
     return seen
 
 
-def _wiki_near_miss_hint(args, wiki_text: str, header: str, *, contain_refusal=False) -> str:
+def _wiki_near_miss_hint(args, wiki_text: str, header: str, *, contain_refusal=False,
+                         card=None) -> str:
     """` Closest headers: A, B.` for a failed exact-match lookup, or ''.
 
     The titles come from the wiki (another user's text), so they are sanitized for
@@ -3030,7 +3483,8 @@ def _wiki_near_miss_hint(args, wiki_text: str, header: str, *, contain_refusal=F
                 verdict = None
         if contain_refusal:
             if verdict is not None and verdict.upper().startswith('UNSAFE:'):
-                print(_SECOND_READER_REFUSAL, file=sys.stderr)
+                print(_SECOND_READER_REFUSAL if _own_board(args, card, lookup=card is None)
+                      else _SECOND_READER_REFUSAL_DEFAULT, file=sys.stderr)
                 raise SystemExit(_EXIT_SAFETY_FLAGGED)
             sys.stdout.write(diagnostics_out.getvalue())
             sys.stderr.write(diagnostics_err.getvalue())
@@ -3338,7 +3792,9 @@ def cmd_wiki_get_part(args, wiki_body, *, setting=None, card=None) -> None:
                 'wiki', f'task #{args.task_id} headings', '\n'.join(t for t, _ in rows),
                 getattr(args, 'no_safety', False),
                 where=f'wiki task #{args.task_id} headings',
+                own_board=lambda: _own_board(args, card, lookup=setting is None),
             ),
+            own_board=_own_board(args, card),
         )
         return
 
@@ -3351,6 +3807,7 @@ def cmd_wiki_get_part(args, wiki_body, *, setting=None, card=None) -> None:
         hint = _wiki_near_miss_hint(
             args, wiki_body, header,
             contain_refusal=_second_reader_eligible(setting, card) and setting['mode'] == 'on',
+            card=card,
         )
         _err(f'No section titled exactly "## {header}" on task #{args.task_id}.{hint}')
         return
@@ -3367,8 +3824,10 @@ def cmd_wiki_get_part(args, wiki_body, *, setting=None, card=None) -> None:
         lambda: _safety_check_or_die(
             'wiki', f'task #{args.task_id}', body, getattr(args, 'no_safety', False),
             where=f'wiki task #{args.task_id} section "{header}"',
+            own_board=lambda: _own_board(args, card, lookup=setting is None),
         ),
         notice,
+        own_board=_own_board(args, card),
     )
 
 
@@ -3428,7 +3887,9 @@ def cmd_wiki(args):
                 'wiki', f'task #{args.task_id}',
                 wiki_body if isinstance(wiki_body, str) else json.dumps(wiki_body),
                 getattr(args, 'no_safety', False), where=f'wiki task #{args.task_id}',
+                own_board=lambda: _own_board(args, card, lookup=setting is None),
             ),
+            own_board=_own_board(args, card),
         )
         return
 

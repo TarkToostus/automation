@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -48,7 +49,8 @@ _DEFAULT_TTL_SEC = 30 * 24 * 60 * 60  # 30 days (was 15 min)
 _DEFAULT_CAP = 10_000  # ~1.1 MB on disk at ~110 B/entry (was 1000)
 # v2: every chunk of the whole text screened, 1000-char overlap (C2 #14865).
 # Unversioned keys came from the first-8000-chars-only screen.
-SCREEN_POLICY = 'full-chunked-overlap-v2'
+# v3: complete file-backed input; discard approvals from the pipe-retry runner.
+SCREEN_POLICY = 'full-chunked-overlap-v3'
 
 
 def _cache_path() -> Path:
@@ -114,14 +116,18 @@ def record_safe(mode: str, title: str, body: str) -> None:
     key = _key(mode, title, body)
     now = time.time()
     try:
-        with path.open('a+') as f:
+        # A stable lock inode serializes writers across data-file replacement.
+        with path.with_suffix('.lock').open('a+') as lock:
             if _HAS_FCNTL:
-                fcntl.flock(f, fcntl.LOCK_EX)
-            f.seek(0)
-            try:
-                data = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                data = {}
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            with path.open('a+') as f:
+                if _HAS_FCNTL:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                f.seek(0)
+                try:
+                    data = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    data = {}
             if not isinstance(data, dict):
                 data = {}
             data[key] = {'verdict': 'SAFE', 'ts': now}
@@ -130,8 +136,20 @@ def record_safe(mode: str, title: str, body: str) -> None:
                 sorted_keys = sorted(data.keys(), key=lambda k: data[k].get('ts', 0))
                 for k in sorted_keys[:drop_n]:
                     data.pop(k, None)
-            f.seek(0)
-            f.truncate()
-            json.dump(data, f)
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', dir=path.parent,
+                                                 prefix='.safety-', delete=False) as out:
+                    temporary = out.name
+                    json.dump(data, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, path)
+            finally:
+                if temporary is not None:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
     except OSError:
         return
