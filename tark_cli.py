@@ -106,6 +106,7 @@ Note: `--json` is a top-level flag and MUST precede the subcommand, e.g.
 
 Auth: TARK_PAT env var (legacy C2_PAT also works), or ~/.config/tark/config.json
 """
+from __future__ import annotations
 
 import argparse
 import concurrent.futures
@@ -1697,7 +1698,7 @@ def _second_reader_setting(args) -> dict | None:
                            and type(board.get('project_id')) is int for board in boards)
                 or not isinstance(since, str)):
             return None
-        if datetime.fromisoformat(since).utcoffset() is None:
+        if datetime.fromisoformat(since.replace('Z', '+00:00')).utcoffset() is None:
             return None
         default = config.get('url') or DEFAULT_URL
         if not default or _get_url().rstrip('/') != default.rstrip('/'):
